@@ -1125,6 +1125,38 @@ impl StateStore {
         }
     }
 
+    /// Change global settings in one read-modify-write.
+    ///
+    /// Held under an exclusive lock, so two writers (two sidebars) cannot drop
+    /// each other's change. Unlike `load_settings`, a file that exists but does
+    /// not parse is an error here: writing defaults over it would erase every
+    /// setting it held.
+    pub fn update_settings<T>(&self, change: impl FnOnce(&mut GlobalSettings) -> T) -> Result<T> {
+        let lock_path = self.base_path.join("settings.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open settings lock: {}", lock_path.display()))?;
+        let _lock = Flock::lock(file, FlockArg::LockExclusive)
+            .map_err(|(_file, errno)| errno)
+            .with_context(|| format!("Failed to acquire settings lock: {}", lock_path.display()))?;
+
+        let path = self.settings_path();
+        let mut settings = match fs::read_to_string(&path) {
+            Ok(content) => serde_json::from_str(&content).with_context(|| {
+                format!("{} does not parse; not overwriting it", path.display())
+            })?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => GlobalSettings::default(),
+            Err(e) => return Err(e).context("Failed to read settings"),
+        };
+        let result = change(&mut settings);
+        self.save_settings(&settings)?;
+        Ok(result)
+    }
+
     /// Save global settings.
     ///
     /// Uses atomic write for crash safety.
@@ -2157,6 +2189,65 @@ mod tests {
         assert_eq!(loaded.sidebar_height, None);
         assert_eq!(loaded.last_pane_id.as_deref(), Some("%5"));
         assert!(loaded.sidebar_pins.is_empty());
+    }
+
+    #[test]
+    fn update_settings_refuses_to_overwrite_a_file_it_cannot_parse() {
+        let (store, _dir) = test_store();
+        let truncated = r#"{"sort_mode":"recency","preview_size":42,"sidebar_pins":["#;
+        fs::write(store.settings_path(), truncated).unwrap();
+
+        let result = store.update_settings(|settings| settings.sidebar_pins.push("a:w".into()));
+
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_to_string(store.settings_path()).unwrap(),
+            truncated
+        );
+    }
+
+    #[test]
+    fn update_settings_keeps_the_rest_when_a_list_has_the_wrong_type() {
+        let (store, _dir) = test_store();
+        fs::write(
+            store.settings_path(),
+            r#"{"sort_mode":"recency","hide_stale":false,"preview_size":42,"last_pane_id":null,"sidebar_pins":"oops"}"#,
+        )
+        .unwrap();
+
+        store
+            .update_settings(|settings| settings.sidebar_pins.push("a:w".into()))
+            .unwrap();
+
+        let loaded = store.load_settings().unwrap();
+        assert_eq!(loaded.preview_size, Some(42));
+        assert_eq!(loaded.sidebar_pins, ["a:w"]);
+    }
+
+    #[test]
+    fn update_settings_from_many_threads_loses_nothing() {
+        let (store, dir) = test_store();
+        let base = store.base_path.clone();
+        let threads: Vec<_> = (0..8)
+            .map(|thread| {
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    let store = StateStore { base_path: base };
+                    for pin in 0..25 {
+                        store
+                            .update_settings(|settings| {
+                                settings.sidebar_pins.push(format!("t{thread}:{pin}"))
+                            })
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(store.load_settings().unwrap().sidebar_pins.len(), 200);
+        drop(dir);
     }
 
     #[test]

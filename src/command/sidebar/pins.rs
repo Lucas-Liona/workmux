@@ -25,15 +25,13 @@ pub fn pin_key(agent: &AgentPane) -> String {
 
 /// Pin `key` at the end of `pins`, or unpin it. Returns whether it is pinned now.
 pub fn toggle(pins: &mut Vec<String>, key: &str) -> bool {
-    match pins.iter().position(|pin| pin == key) {
-        Some(at) => {
-            pins.remove(at);
-            false
-        }
-        None => {
-            pins.push(key.to_string());
-            true
-        }
+    if pins.iter().any(|pin| pin == key) {
+        // Every copy: a hand-edited file can name a window twice.
+        pins.retain(|pin| pin != key);
+        false
+    } else {
+        pins.push(key.to_string());
+        true
     }
 }
 
@@ -66,14 +64,11 @@ pub fn saved() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Flip one pin in settings.json. Read, change and write in one go so two
-/// sidebars toggling different agents do not drop each other's pin.
+/// Flip one pin in settings.json, under the settings lock so two sidebars
+/// toggling different agents do not drop each other's pin.
 pub fn toggle_saved(key: &str) -> Result<bool> {
-    let store = crate::state::StateStore::new()?;
-    let mut settings = store.load_settings()?;
-    let pinned = toggle(&mut settings.sidebar_pins, key);
-    store.save_settings(&settings)?;
-    Ok(pinned)
+    crate::state::StateStore::new()?
+        .update_settings(|settings| toggle(&mut settings.sidebar_pins, key))
 }
 
 #[cfg(test)]
@@ -121,6 +116,14 @@ mod tests {
         let mut pins = vec!["a:1".to_string()];
         assert!(toggle(&mut pins, "b:2"));
         assert_eq!(pins, ["a:1", "b:2"]);
+        assert!(!toggle(&mut pins, "a:1"));
+        assert_eq!(pins, ["b:2"]);
+    }
+
+    #[test]
+    fn unpinning_removes_every_copy_of_a_pin() {
+        // A hand-edited file can name a window twice.
+        let mut pins = vec!["a:1".to_string(), "b:2".to_string(), "a:1".to_string()];
         assert!(!toggle(&mut pins, "a:1"));
         assert_eq!(pins, ["b:2"]);
     }

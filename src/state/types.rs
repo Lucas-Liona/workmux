@@ -256,8 +256,17 @@ pub struct GlobalSettings {
     pub sidebar_hint_dismissed: bool,
 
     /// Pinned sidebar agents as `session:window`, in the order they were pinned.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub sidebar_pins: Vec<String>,
+}
+
+/// A list of strings, or empty when the stored value has another shape, so a
+/// hand-edited mistake in one list does not make the whole file unreadable.
+fn lenient_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// Tracks which pane last-done navigated to, so repeated presses cycle

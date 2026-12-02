@@ -395,7 +395,10 @@ A pin names the agent's session and window (`session:window`), not its pane, so
 every pane of a pinned window is pinned, and the pin still applies after a
 multiplexer restart brings the window back under the same name. Pins are kept
 in `settings.json` and shared by every sidebar. A pin whose window is gone does
-nothing until the window returns. The top bar keeps pinned agents first but
+nothing until a window of that name returns, and then it pins that window,
+whatever it now runs. Two windows sharing a name in one session share a pin.
+Renaming a pinned window unpins it and leaves the old name in `settings.json`,
+where it stays until that name comes back and is unpinned. The top bar keeps pinned agents first but
 draws no header.
 
 Set `pinning: false` in the global config to drop the section and the key;

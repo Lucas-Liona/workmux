@@ -588,8 +588,8 @@ fn footer_line(app: &SidebarApp, text: String) -> Line<'static> {
 /// What releasing a dragged row would do, longest wording first. A press that
 /// has not left its row may still be a click, so it says nothing yet.
 fn drag_notice(app: &SidebarApp) -> Option<&'static [&'static str]> {
-    let drag = app.drag.filter(|drag| drag.dragging)?;
-    let Some(target) = drag.target else {
+    app.drag.as_ref().filter(|drag| drag.dragging)?;
+    let Some(target) = app.drag_target() else {
         return Some(&["no drop here · esc: put back", "esc: put back"]);
     };
     let pinned = |idx: usize| {
@@ -2730,7 +2730,6 @@ mod tests {
 
     #[test]
     fn a_drag_says_on_the_footer_what_a_drop_would_do() {
-        use super::super::app::{RowDrag, RowMove};
         let mut app = tile_app();
         app.notice = Some(super::super::app::Notice {
             options: &["a notice"],
@@ -2739,42 +2738,24 @@ mod tests {
         let first = app.agents[0].pane_id.clone();
         app.pinned_pane_ids = std::collections::HashSet::from([first]);
         app.rebuild_rows();
-        let source_row = app.row_of_agent(1).unwrap();
-        let drag = |target| {
-            Some(RowDrag {
-                source_row,
-                dragging: true,
-                target,
-            })
+        let row = |idx| app.row_of_agent(idx).unwrap();
+        let (pinned_row, source_row, below_row) = (row(0), row(1), row(2));
+        let mut footer_over = |hovered| {
+            app.mouse_press(source_row);
+            app.mouse_drag(hovered);
+            let footer = rendered(&mut app, 30, 12).last().unwrap().clone();
+            app.cancel_drag();
+            footer
         };
 
-        app.drag = drag(Some(RowMove {
-            source: 1,
-            anchor: 0,
-            after: true,
-        }));
-        let footer = rendered(&mut app, 30, 12).last().unwrap().clone();
+        let footer = footer_over(Some(pinned_row));
         assert!(footer.contains("pin here"), "footer was {footer:?}");
-
-        app.drag = drag(Some(RowMove {
-            source: 1,
-            anchor: 2,
-            after: true,
-        }));
-        let footer = rendered(&mut app, 30, 12).last().unwrap().clone();
+        let footer = footer_over(Some(below_row));
         assert!(footer.contains("move here"), "footer was {footer:?}");
-
-        app.drag = drag(None);
-        let footer = rendered(&mut app, 30, 12).last().unwrap().clone();
+        let footer = footer_over(None);
         assert!(footer.contains("put back"), "footer was {footer:?}");
-
         // A press that has not left its row is a click so far: no footer.
-        app.drag = Some(RowDrag {
-            source_row,
-            dragging: false,
-            target: None,
-        });
-        let footer = rendered(&mut app, 30, 12).last().unwrap().clone();
+        let footer = footer_over(Some(source_row));
         assert!(footer.contains("a notice"), "footer was {footer:?}");
     }
 

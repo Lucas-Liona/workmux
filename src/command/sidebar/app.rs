@@ -281,14 +281,21 @@ pub struct RowMove {
 /// (a press that only records, a drag that starts once the pointer leaves the
 /// row, a release that drops) follows herdr's workspace drag
 /// (src/client/shell/mouse.rs, Apache-2.0).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Snapshots keep arriving while the button is held, so rows can re-sort or
+/// go away under it: the drag holds the pressed agent's pane and the row
+/// under the pointer, and works out what a release means only when asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowDrag {
+    /// Pane of the agent pressed.
+    pub pane_id: String,
     /// Presentation row pressed.
-    pub source_row: usize,
-    /// Whether the pointer has left the pressed row since.
+    pub pressed_row: usize,
+    /// Whether the pointer has left the pressed row since, over the list or
+    /// off it.
     pub dragging: bool,
-    /// Where a release would drop it, if anywhere.
-    pub target: Option<RowMove>,
+    /// Row under the pointer, if it is over the list.
+    pub hovered: Option<usize>,
 }
 
 /// What a left release means.
@@ -1747,41 +1754,45 @@ impl SidebarApp {
 
     /// A left press on presentation row `row`.
     pub fn mouse_press(&mut self, row: usize) {
-        self.drag = self.agent_of_row(row).map(|_| RowDrag {
-            source_row: row,
+        self.drag = self.agent_of_row(row).map(|idx| RowDrag {
+            pane_id: self.agents[idx].pane_id.clone(),
+            pressed_row: row,
             dragging: false,
-            target: None,
+            hovered: Some(row),
         });
     }
 
     /// The pointer moved with the left button down, over `row` if over the list.
     pub fn mouse_drag(&mut self, row: Option<usize>) {
-        let Some(drag) = self.drag else {
-            return;
-        };
-        let dragging = drag.dragging || row.is_some_and(|row| row != drag.source_row);
-        let target = row.and_then(|row| self.drop_target(drag.source_row, row));
-        self.drag = Some(RowDrag {
-            dragging,
-            target,
-            ..drag
-        });
+        if let Some(drag) = &mut self.drag {
+            drag.dragging |= row != Some(drag.pressed_row);
+            drag.hovered = row;
+        }
     }
 
-    /// The left button came up.
+    /// The pressed agent's index now, if it is still listed.
+    fn dragged_agent(&self) -> Option<usize> {
+        let drag = self.drag.as_ref()?;
+        self.agents
+            .iter()
+            .position(|agent| agent.pane_id == drag.pane_id)
+    }
+
+    /// Where releasing the held drag would drop it, if anywhere.
+    pub fn drag_target(&self) -> Option<RowMove> {
+        let drag = self.drag.as_ref().filter(|drag| drag.dragging)?;
+        let source_row = self.row_of_agent(self.dragged_agent()?)?;
+        self.drop_target(source_row, drag.hovered?)
+    }
+
+    /// The left button came up. A pressed agent that has gone away since
+    /// makes it nothing.
     pub fn mouse_release(&mut self) -> Release {
-        match self.drag.take() {
-            Some(RowDrag {
-                dragging: false,
-                source_row,
-                ..
-            }) => self
-                .agent_of_row(source_row)
-                .map_or(Release::Nothing, Release::Click),
-            Some(RowDrag {
-                target: Some(target),
-                ..
-            }) => Release::Drop(target),
+        let target = self.drag_target();
+        let agent = self.dragged_agent();
+        match (self.drag.take(), agent) {
+            (Some(drag), Some(idx)) if !drag.dragging => Release::Click(idx),
+            (Some(_), Some(_)) => target.map_or(Release::Nothing, Release::Drop),
             _ => Release::Nothing,
         }
     }
@@ -3013,7 +3024,7 @@ mod grouping_tests {
         app.mouse_press(5);
         app.mouse_drag(Some(2));
         app.mouse_drag(Some(4));
-        assert!(app.drag.is_some_and(|drag| drag.dragging));
+        assert!(app.drag.as_ref().is_some_and(|drag| drag.dragging));
         assert_eq!(
             app.mouse_release(),
             Release::Drop(RowMove {
@@ -3029,6 +3040,68 @@ mod grouping_tests {
         assert_eq!(app.mouse_release(), Release::Nothing);
         app.mouse_press(5);
         app.mouse_drag(Some(4));
+        app.mouse_drag(None);
+        assert_eq!(app.mouse_release(), Release::Nothing);
+    }
+
+    /// drag_app's agents re-sorted: PINNED %2 %1 | LIVE %4 %3.
+    fn resorted(app: &mut SidebarApp, keep: &[&str]) {
+        let mut agents = keyed(&[
+            ("%2", "api", "s"),
+            ("%1", "api", "s"),
+            ("%4", "api", "s"),
+            ("%3", "api", "s"),
+        ]);
+        agents.retain(|agent| keep.contains(&agent.pane_id.as_str()));
+        app.apply_snapshot(pinned(snapshot(None, agents), &["%2", "%1"]));
+    }
+
+    fn pane(app: &SidebarApp, idx: usize) -> &str {
+        &app.agents[idx].pane_id
+    }
+
+    #[test]
+    fn a_click_through_a_resort_focuses_the_agent_pressed() {
+        let mut app = drag_app();
+        app.mouse_press(4); // %3
+        resorted(&mut app, &["%1", "%2", "%3", "%4"]);
+        let Release::Click(idx) = app.mouse_release() else {
+            panic!("not a click");
+        };
+        assert_eq!(pane(&app, idx), "%3");
+    }
+
+    #[test]
+    fn a_press_on_an_agent_that_goes_away_comes_to_nothing() {
+        let mut app = drag_app();
+        app.mouse_press(4); // %3
+        resorted(&mut app, &["%1", "%2", "%4"]);
+        assert_eq!(app.mouse_release(), Release::Nothing);
+        app.mouse_press(4); // %4 now
+        app.mouse_drag(Some(1));
+        resorted(&mut app, &["%1", "%2"]);
+        assert_eq!(app.mouse_release(), Release::Nothing);
+    }
+
+    #[test]
+    fn a_drag_through_a_resort_moves_the_agent_pressed_to_the_row_under_the_pointer() {
+        let mut app = drag_app();
+        app.mouse_press(4); // %3
+        app.mouse_drag(Some(1)); // up, over %1
+        resorted(&mut app, &["%1", "%2", "%3", "%4"]);
+        // Row 1 is %2 now; the pointer has not moved.
+        let Release::Drop(row_move) = app.mouse_release() else {
+            panic!("not a drop");
+        };
+        assert_eq!(pane(&app, row_move.source), "%3");
+        assert_eq!(pane(&app, row_move.anchor), "%2");
+        assert!(!row_move.after);
+    }
+
+    #[test]
+    fn leaving_the_list_straight_from_the_press_is_a_drag_not_a_click() {
+        let mut app = drag_app();
+        app.mouse_press(4);
         app.mouse_drag(None);
         assert_eq!(app.mouse_release(), Release::Nothing);
     }

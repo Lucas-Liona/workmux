@@ -325,6 +325,7 @@ pub fn run() -> Result<()> {
                 stale_threshold_secs,
                 git_status_enabled,
                 pinning,
+                reorder,
             ) = {
                 let cfg = config.lock().unwrap();
                 (
@@ -336,6 +337,7 @@ pub fn run() -> Result<()> {
                     cfg.stale_after_secs(),
                     cfg.sidebar.git_status(),
                     cfg.sidebar.pinning(),
+                    cfg.sidebar.reorder(),
                 )
             };
             // Folding is part of the grouped presentation: a flat list shows
@@ -367,6 +369,11 @@ pub fn run() -> Result<()> {
                     sleeping_pane_ids: tmux_state.prefs.sleeping_panes.clone(),
                     pins: if pinning {
                         super::pins::live(agents, tmux_state.server_boot_id.as_deref())
+                    } else {
+                        Vec::new()
+                    },
+                    manual_order: if reorder {
+                        super::reorder::saved()
                     } else {
                         Vec::new()
                     },

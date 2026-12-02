@@ -229,7 +229,18 @@ fn order_agents(
     now: u64,
     staleness: &StalenessContext<'_>,
     sink_dormant_groups: bool,
+    manual_order: &[String],
 ) {
+    // A manual order outranks `sort` inside a group: named agents first, in
+    // its order, then the rest as `sort` places them. Empty, it ranks all
+    // agents the same and `sort` decides alone.
+    let manual_rank = |agent: &AgentPane| {
+        let key = super::pins::pin_key(agent);
+        manual_order
+            .iter()
+            .position(|named| *named == key)
+            .unwrap_or(usize::MAX)
+    };
     let dormant = if sink_dormant_groups {
         dormant_groups(agents, group_by, now, staleness)
     } else {
@@ -247,6 +258,7 @@ fn order_agents(
         SidebarSort::Recency => agents.sort_by_cached_key(|a| {
             (
                 group_sort_key(a),
+                manual_rank(a),
                 staleness.sleeping.contains(&a.pane_id),
                 activity_age(a, now),
                 pane_num(a),
@@ -255,6 +267,7 @@ fn order_agents(
         SidebarSort::Priority => agents.sort_by_cached_key(|a| {
             (
                 group_sort_key(a),
+                manual_rank(a),
                 priority_category(a, now, staleness),
                 activity_age(a, now),
                 pane_num(a),
@@ -265,6 +278,7 @@ fn order_agents(
         SidebarSort::Window => agents.sort_by_cached_key(|a| {
             (
                 group_sort_key(a),
+                manual_rank(a),
                 a.session.clone(),
                 a.window_index.map(u64::from).unwrap_or(u64::MAX),
                 pane_num(a),
@@ -318,6 +332,8 @@ pub(crate) struct SnapshotInputs {
     /// Pinned windows in pin order, as `pins::window_of` names them. Empty
     /// when pinning is off.
     pub pins: Vec<String>,
+    /// Manual order of the other agents (`session:window`). Empty: `sort` decides.
+    pub manual_order: Vec<String>,
 }
 
 /// Build a snapshot from reconciled agents and tmux state.
@@ -345,6 +361,7 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         sleeping_pane_ids,
         interrupted_pane_ids,
         pins,
+        manual_order,
     } = input;
 
     let done_icon = status_icons.done();
@@ -400,7 +417,15 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         interrupted: &interrupted_pane_ids,
         stale_threshold_secs,
     };
-    order_agents(&mut agents, group_by, sort, now, &staleness, collapse_stale);
+    order_agents(
+        &mut agents,
+        group_by,
+        sort,
+        now,
+        &staleness,
+        collapse_stale,
+        &manual_order,
+    );
     // After the sort, so the pinned group keeps pin order whatever `sort` says.
     let pinned_pane_ids = super::pins::pin_to_top(&mut agents, &pins);
 
@@ -663,7 +688,7 @@ mod tests {
             interrupted: &interrupted,
             stale_threshold_secs: STALE_THRESHOLD_SECS,
         };
-        order_agents(&mut agents, group_by, sort, now, &staleness, false);
+        order_agents(&mut agents, group_by, sort, now, &staleness, false, &[]);
         order(&agents)
     }
 
@@ -768,6 +793,94 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_order_wins_inside_each_group_and_new_agents_follow() {
+        for group_by in [
+            None,
+            Some(SidebarGroupBy::Project),
+            Some(SidebarGroupBy::Session),
+        ] {
+            for sort in [
+                SidebarSort::Recency,
+                SidebarSort::Priority,
+                SidebarSort::Window,
+            ] {
+                let fixture = || {
+                    let mut agents = grouping_fixture(NOW);
+                    for a in &mut agents {
+                        a.window_name = format!("w{}", a.pane_id.trim_start_matches('%'));
+                    }
+                    agents
+                };
+                // %3 is not named: it stands for an agent started after the
+                // order was set.
+                let manual = vec![
+                    "alpha:w4".to_string(),
+                    "beta:w1".to_string(),
+                    "alpha:w5".to_string(),
+                    "alpha:w2".to_string(),
+                ];
+                let sorted = build_snapshot(SnapshotInputs {
+                    agents: fixture(),
+                    sort,
+                    group_by,
+                    ..Default::default()
+                });
+                let manual_snapshot = build_snapshot(SnapshotInputs {
+                    agents: fixture(),
+                    sort,
+                    group_by,
+                    manual_order: manual.clone(),
+                    ..Default::default()
+                });
+                // Expected: the sorted list's group blocks, each reordered by
+                // the manual list with unnamed agents after, in sorted order.
+                let rank = |agent: &AgentPane| {
+                    manual
+                        .iter()
+                        .position(|key| *key == super::super::pins::pin_key(agent))
+                        .unwrap_or(usize::MAX)
+                };
+                let mut expected: Vec<AgentPane> = Vec::new();
+                let mut block: Vec<AgentPane> = Vec::new();
+                for agent in sorted.agents {
+                    let same = block.last().is_none_or(|last| {
+                        group_by
+                            .is_none_or(|mode| group_label(last, mode) == group_label(&agent, mode))
+                    });
+                    if !same {
+                        block.sort_by_key(|a| rank(a));
+                        expected.append(&mut block);
+                    }
+                    block.push(agent);
+                }
+                block.sort_by_key(|a| rank(a));
+                expected.append(&mut block);
+                assert_eq!(
+                    order(&manual_snapshot.agents),
+                    order(&expected),
+                    "{group_by:?} {sort:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pins_still_lead_a_manual_order() {
+        let mut agents = grouping_fixture(NOW);
+        for a in &mut agents {
+            a.window_name = format!("w{}", a.pane_id.trim_start_matches('%'));
+        }
+        let snapshot = build_snapshot(SnapshotInputs {
+            agents,
+            sort: SidebarSort::Priority,
+            pins: vec!["beta:w3".to_string()],
+            manual_order: vec!["alpha:w4".to_string(), "beta:w3".to_string()],
+            ..Default::default()
+        });
+        assert_eq!(&order(&snapshot.agents)[..2], ["%3", "%4"]);
+    }
+
+    #[test]
     fn waiting_and_done_stay_actionable_regardless_of_age() {
         // %1 has waited 10000s, %5 worked 1s ago: waiting still leads.
         let order = ordered(NOW, None, SidebarSort::Priority, &[], &[]);
@@ -829,6 +942,7 @@ mod tests {
             NOW + 30,
             &staleness,
             false,
+            &[],
         );
         assert_eq!(order(&agents), first);
     }
@@ -855,6 +969,7 @@ mod tests {
             NOW,
             &staleness,
             true,
+            &[],
         );
         assert_eq!(order(&agents), ["%2", "%1"]);
 
@@ -867,6 +982,7 @@ mod tests {
             NOW,
             &staleness,
             false,
+            &[],
         );
         assert_eq!(order(&agents), ["%1", "%2"]);
     }
@@ -904,6 +1020,7 @@ mod tests {
             NOW,
             &staleness,
             false,
+            &[],
         );
         assert_eq!(order(&agents), ["%1", "%2", "%3"]);
     }

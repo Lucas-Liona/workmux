@@ -254,6 +254,7 @@ pub(super) struct TickInput {
     pub(super) check_statuses: HashMap<PathBuf, CheckPathEntry>,
     pub(super) sleeping_pane_ids: HashSet<String>,
     pub(super) pins: Vec<String>,
+    pub(super) manual_order: Vec<String>,
 }
 
 /// A state-file write to apply after computing the tick.
@@ -304,6 +305,7 @@ pub(super) fn compute_tick(
         check_statuses,
         sleeping_pane_ids,
         pins,
+        manual_order,
     } = input;
 
     // Phase 1: Inactivity detection
@@ -356,6 +358,7 @@ pub(super) fn compute_tick(
         sleeping_pane_ids,
         interrupted_pane_ids: interrupted.clone(),
         pins,
+        manual_order,
     });
 
     // Phase 4: Determine runtime write side effect
@@ -789,6 +792,7 @@ mod tests {
                     check_statuses: HashMap::new(),
                     sleeping_pane_ids: HashSet::new(),
                     pins: Vec::new(),
+                    manual_order: Vec::new(),
                 },
                 tracker,
                 last,

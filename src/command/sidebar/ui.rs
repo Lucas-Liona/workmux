@@ -559,6 +559,9 @@ fn help_entries(app: &SidebarApp) -> Vec<(&'static str, &'static str)> {
     if app.pinning {
         entries.push(("p", "pin"));
     }
+    if app.reorder {
+        entries.extend([("J K", "move row"), ("=", "sorted order")]);
+    }
     entries.push(("q", "quit"));
     entries
 }
@@ -1885,6 +1888,22 @@ mod tests {
         assert!(help_entries(&app).contains(&("p", "pin")));
         app.pinning = false;
         assert!(!help_entries(&app).iter().any(|(key, _)| *key == "p"));
+    }
+
+    #[test]
+    fn help_lists_the_move_keys_only_while_reorder_is_on() {
+        let mut app = SidebarApp::test_with_template_error(TemplateError {
+            location: String::new(),
+            message: String::new(),
+        });
+        assert!(help_entries(&app).contains(&("J K", "move row")));
+        assert!(help_entries(&app).contains(&("=", "sorted order")));
+        app.reorder = false;
+        assert!(
+            !help_entries(&app)
+                .iter()
+                .any(|(key, _)| *key == "J K" || *key == "=")
+        );
     }
 
     fn tile_fixture() -> SidebarApp {

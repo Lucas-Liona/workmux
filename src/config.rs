@@ -642,6 +642,10 @@ pub struct SidebarConfig {
     /// Let `p` pin agents into a group above the rest, which `sort` leaves
     /// alone. Off hides the group and the key; saved pins are kept. Default: true.
     pub pinning: Option<bool>,
+
+    /// Let `J`/`K` and a mouse drag set a manual row order, and `=` clear it.
+    /// Off ignores a saved order and leaves it in place. Default: true.
+    pub reorder: Option<bool>,
 }
 
 impl SidebarConfig {
@@ -666,6 +670,10 @@ impl SidebarConfig {
 
     pub fn pinning(&self) -> bool {
         self.pinning.unwrap_or(true)
+    }
+
+    pub fn reorder(&self) -> bool {
+        self.reorder.unwrap_or(true)
     }
 
     /// Grouping asked for by config, with `none` resolved. Grouping is opt in:
@@ -3398,6 +3406,7 @@ impl Config {
             // One daemon orders every sidebar on the server, so pinning is
             // read from global config only, like `git_status`.
             pinning: self.sidebar.pinning,
+            reorder: self.sidebar.reorder,
         };
 
         // Sandbox config: per-field override with nested struct merging
@@ -3978,6 +3987,10 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 #   # Let 'p' pin agents into a group on top that `sort` leaves alone. Pins are
 #   # kept in settings.json and survive a restart. Default: true.
 #   pinning: true
+#
+#   # Let 'J'/'K' and a mouse drag set a manual row order below the pinned
+#   # group, and '=' go back to `sort`. Kept in settings.json. Default: true.
+#   reorder: true
 #
 #   horizontal:
 #     item_width: 24  # horizontal chip width in columns, clamped 12-80
@@ -5261,6 +5274,16 @@ sidebar:
 
         let project: Config = serde_yaml::from_str("sidebar:\n  pinning: true\n").unwrap();
         assert!(!off.merge(project).sidebar.pinning());
+    }
+
+    #[test]
+    fn sidebar_reorder_is_on_by_default_and_global_only() {
+        assert!(Config::default().sidebar.reorder());
+        let off: Config = serde_yaml::from_str("sidebar:\n  reorder: false\n").unwrap();
+        assert!(!off.sidebar.reorder());
+
+        let project: Config = serde_yaml::from_str("sidebar:\n  reorder: true\n").unwrap();
+        assert!(!off.merge(project).sidebar.reorder());
     }
 
     #[test]

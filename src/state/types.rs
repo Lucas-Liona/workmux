@@ -258,6 +258,11 @@ pub struct GlobalSettings {
     /// Pinned sidebar windows, in the order they were pinned.
     #[serde(default, deserialize_with = "lenient_list")]
     pub sidebar_pins: Vec<SidebarPin>,
+
+    /// Manual order of the unpinned sidebar agents as `session:window`. Empty
+    /// means `sort` decides.
+    #[serde(default, deserialize_with = "lenient_list")]
+    pub sidebar_order: Vec<String>,
 }
 
 /// A list, or empty when the stored value has another shape, so a hand-edited

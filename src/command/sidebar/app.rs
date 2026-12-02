@@ -267,6 +267,22 @@ pub enum SidebarRow {
     },
 }
 
+/// One row moved next to another: `source` goes just before `anchor`, or
+/// just after it with `after`. Agent indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowMove {
+    pub source: usize,
+    pub anchor: usize,
+    pub after: bool,
+}
+
+/// The lists a move rewrites. `None` leaves that list as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MovePlan {
+    pub pins: Option<Vec<String>>,
+    pub order: Option<Vec<String>>,
+}
+
 /// Label of the rule above the groups that hold nothing but stale agents.
 pub const STALE_RULE_LABEL: &str = "STALE";
 
@@ -348,6 +364,8 @@ pub struct SidebarApp {
     pub pinned_pane_ids: std::collections::HashSet<String>,
     /// Whether `p` pins (`sidebar.pinning`).
     pub pinning: bool,
+    /// Whether `J`/`K`, `=` and a drag reorder rows (`sidebar.reorder`).
+    pub reorder: bool,
     /// Parsed sidebar templates.
     pub templates: ParsedTemplates,
     /// Most recent template parse failure, shown in the sidebar until fixed.
@@ -433,6 +451,7 @@ impl SidebarApp {
             sleeping_pane_ids: std::collections::HashSet::new(),
             pinned_pane_ids: std::collections::HashSet::new(),
             pinning: true,
+            reorder: true,
             templates: ParsedTemplates {
                 compact: parse_line("{primary}").unwrap(),
                 tiles: vec![parse_line("{primary}").unwrap()],
@@ -531,6 +550,7 @@ impl SidebarApp {
             sleeping_pane_ids: std::collections::HashSet::new(),
             pinned_pane_ids: std::collections::HashSet::new(),
             pinning: config.sidebar.pinning(),
+            reorder: config.sidebar.reorder(),
             templates,
             template_error,
             agent_icons,
@@ -739,6 +759,7 @@ impl SidebarApp {
         self.enter_action = cfg.sidebar.enter_action();
         self.configured_group_by = cfg.sidebar.group_by();
         self.pinning = cfg.sidebar.pinning();
+        self.reorder = cfg.sidebar.reorder();
     }
 
     /// Whether to offer the grouping hint on this frame.
@@ -1537,6 +1558,131 @@ impl SidebarApp {
         let boot_id = self.mux.server_boot_id().ok().flatten();
         if let Err(error) = super::pins::toggle_saved(agent, boot_id.as_deref()) {
             warn!(%error, "failed to persist sidebar pin");
+        }
+        super::daemon_ctrl::signal_daemon(&self.host);
+    }
+
+    /// Where `J` (`delta` 1) or `K` (`delta` -1) would put the selected agent:
+    /// beside its neighbour in the same run of rows. A header, a fold or the
+    /// list's end stops it, so a key never moves a row out of its section.
+    pub fn key_move(&self, delta: isize) -> Option<RowMove> {
+        let row = self.list_state.selected()?;
+        let source = self.agent_of_row(row)?;
+        let neighbour = row.checked_add_signed(delta)?;
+        let anchor = self.agent_of_row(neighbour)?;
+        Some(RowMove {
+            source,
+            anchor,
+            after: delta > 0,
+        })
+    }
+
+    /// What a move does to the pin list and the manual order, given the saved
+    /// ones (which may name windows that are not running). `None` when the
+    /// move changes nothing or crosses between groups.
+    pub fn plan_move(
+        &self,
+        row_move: RowMove,
+        saved_pins: &[String],
+        saved_order: &[String],
+    ) -> Option<MovePlan> {
+        use super::pins::pin_key;
+        use super::reorder::{dedup_keys, move_before, with_absent};
+
+        let RowMove {
+            source,
+            anchor,
+            after,
+        } = row_move;
+        let source_agent = self.agents.get(source)?;
+        let anchor_agent = self.agents.get(anchor)?;
+        let source_key = pin_key(source_agent);
+        let anchor_key = pin_key(anchor_agent);
+        if source_key == anchor_key {
+            return None;
+        }
+        let is_pinned = |agent: &AgentPane| self.pinned_pane_ids.contains(&agent.pane_id);
+        let into_pins = is_pinned(anchor_agent);
+        // Rows below the pins stay in their group: the group is a fact about
+        // the agent (its project or session), not a place it can be moved to.
+        if !into_pins
+            && let Some(group_by) = self.group_by
+            && group_label(source_agent, group_by) != group_label(anchor_agent, group_by)
+        {
+            return None;
+        }
+
+        // The section the row lands in, as drawn, plus the saved keys of
+        // windows that are not running.
+        let section = |pinned: bool, saved: &[String]| {
+            let shown = dedup_keys(
+                self.agents
+                    .iter()
+                    .filter(|agent| is_pinned(agent) == pinned)
+                    .map(pin_key),
+            );
+            with_absent(shown, saved)
+        };
+        let mut moved = section(into_pins, if into_pins { saved_pins } else { saved_order });
+        // "After the anchor" is "before whatever follows it once the source
+        // has left", or last.
+        let before = if after {
+            let others: Vec<&String> = moved.iter().filter(|key| **key != source_key).collect();
+            let at = others.iter().position(|key| **key == anchor_key)?;
+            others.get(at + 1).map(|key| (*key).clone())
+        } else {
+            Some(anchor_key)
+        };
+        let changed = move_before(&mut moved, &source_key, before.as_deref());
+
+        let mut plan = MovePlan::default();
+        if into_pins {
+            if !changed {
+                return None;
+            }
+            plan.pins = Some(moved);
+        } else {
+            if is_pinned(source_agent) {
+                let mut pins = section(true, saved_pins);
+                pins.retain(|key| *key != source_key);
+                plan.pins = Some(pins);
+            } else if !changed {
+                return None;
+            }
+            plan.order = Some(moved);
+        }
+        Some(plan)
+    }
+
+    /// Apply a move to settings.json and have the daemon reorder. The
+    /// selection follows the agent, since it is kept by pane id.
+    pub fn move_row(&mut self, row_move: RowMove) {
+        if !self.reorder {
+            return;
+        }
+        let saved = crate::state::StateStore::new().and_then(|store| store.load_settings());
+        let (saved_pins, saved_order) = saved
+            .map(|settings| {
+                let pins = settings.sidebar_pins.into_iter().map(|pin| pin.key);
+                (pins.collect::<Vec<_>>(), settings.sidebar_order)
+            })
+            .unwrap_or_default();
+        let Some(plan) = self.plan_move(row_move, &saved_pins, &saved_order) else {
+            return;
+        };
+        if let Err(error) = super::reorder::save(plan.pins, plan.order) {
+            warn!(%error, "failed to persist sidebar order");
+        }
+        super::daemon_ctrl::signal_daemon(&self.host);
+    }
+
+    /// Drop the manual order, so `sort` orders the rows again. Pins stay.
+    pub fn clear_manual_order(&mut self) {
+        if !self.reorder {
+            return;
+        }
+        if let Err(error) = super::reorder::save(None, Some(Vec::new())) {
+            warn!(%error, "failed to clear sidebar order");
         }
         super::daemon_ctrl::signal_daemon(&self.host);
     }
@@ -2440,6 +2586,178 @@ mod grouping_tests {
             agent("%2", "api", "beta"),
             agent("%3", "mobile", "alpha"),
         ]
+    }
+
+    /// Agents whose windows are named after their panes, so each is its own
+    /// pin and order key (`session:pane`).
+    fn keyed(list: &[(&str, &str, &str)]) -> Vec<AgentPane> {
+        list.iter()
+            .map(|(pane, project, session)| {
+                let mut a = agent(pane, project, session);
+                a.window_name = pane.trim_start_matches('%').to_string();
+                a
+            })
+            .collect()
+    }
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|key| (*key).to_string()).collect()
+    }
+
+    fn select(app: &mut SidebarApp, agent_idx: usize) {
+        let row = app.row_of_agent(agent_idx).unwrap();
+        app.list_state.select(Some(row));
+    }
+
+    #[test]
+    fn keys_move_a_row_inside_its_section_only() {
+        let mut app = app();
+        let agents = keyed(&[("%1", "api", "s"), ("%2", "api", "s"), ("%3", "api", "s")]);
+        app.apply_snapshot(pinned(snapshot(None, agents), &["%1"]));
+        // PINNED: %1 | LIVE: %2 %3
+        select(&mut app, 1);
+        assert_eq!(
+            app.key_move(1),
+            Some(RowMove {
+                source: 1,
+                anchor: 2,
+                after: true
+            })
+        );
+        // The top of LIVE: K would cross the header, so it does nothing.
+        assert_eq!(app.key_move(-1), None);
+        select(&mut app, 2);
+        assert_eq!(
+            app.key_move(-1),
+            Some(RowMove {
+                source: 2,
+                anchor: 1,
+                after: false
+            })
+        );
+        assert_eq!(app.key_move(1), None);
+        select(&mut app, 0);
+        assert_eq!(app.key_move(1), None);
+    }
+
+    #[test]
+    fn moving_below_the_pins_writes_the_manual_order_with_absent_windows_kept() {
+        let mut app = app();
+        let agents = keyed(&[("%1", "api", "s"), ("%2", "api", "s"), ("%3", "api", "s")]);
+        app.apply_snapshot(snapshot(None, agents));
+        let plan = app.plan_move(
+            RowMove {
+                source: 0,
+                anchor: 1,
+                after: true,
+            },
+            &[],
+            &strings(&["s:gone", "s:3"]),
+        );
+        assert_eq!(
+            plan,
+            Some(MovePlan {
+                pins: None,
+                order: Some(strings(&["s:2", "s:1", "s:3", "s:gone"])),
+            })
+        );
+    }
+
+    #[test]
+    fn moving_inside_the_pins_rewrites_only_the_pin_list() {
+        let mut app = app();
+        let agents = keyed(&[("%1", "api", "s"), ("%2", "api", "s"), ("%3", "api", "s")]);
+        app.apply_snapshot(pinned(snapshot(None, agents), &["%1", "%2"]));
+        let plan = app.plan_move(
+            RowMove {
+                source: 1,
+                anchor: 0,
+                after: false,
+            },
+            &strings(&["s:1", "s:2", "s:gone"]),
+            &[],
+        );
+        assert_eq!(
+            plan,
+            Some(MovePlan {
+                pins: Some(strings(&["s:2", "s:1", "s:gone"])),
+                order: None,
+            })
+        );
+    }
+
+    #[test]
+    fn dropping_into_the_pins_pins_and_out_of_them_unpins() {
+        let mut app = app();
+        let agents = keyed(&[("%1", "api", "s"), ("%2", "api", "s"), ("%3", "api", "s")]);
+        app.apply_snapshot(pinned(snapshot(None, agents), &["%1"]));
+        // %3 dropped above %1: pinned first.
+        assert_eq!(
+            app.plan_move(
+                RowMove {
+                    source: 2,
+                    anchor: 0,
+                    after: false
+                },
+                &strings(&["s:1"]),
+                &[],
+            ),
+            Some(MovePlan {
+                pins: Some(strings(&["s:3", "s:1"])),
+                order: None,
+            })
+        );
+        // %1 dropped after %3: unpinned, placed last below the pins.
+        assert_eq!(
+            app.plan_move(
+                RowMove {
+                    source: 0,
+                    anchor: 2,
+                    after: true
+                },
+                &strings(&["s:1"]),
+                &[],
+            ),
+            Some(MovePlan {
+                pins: Some(Vec::new()),
+                order: Some(strings(&["s:2", "s:3", "s:1"])),
+            })
+        );
+    }
+
+    #[test]
+    fn a_move_into_another_group_or_onto_itself_does_nothing() {
+        let mut app = app();
+        let agents = keyed(&[
+            ("%1", "api", "s"),
+            ("%2", "api", "s"),
+            ("%3", "mobile", "s"),
+        ]);
+        app.apply_snapshot(snapshot(Some(SidebarGroupBy::Project), agents));
+        assert_eq!(
+            app.plan_move(
+                RowMove {
+                    source: 0,
+                    anchor: 2,
+                    after: false
+                },
+                &[],
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            app.plan_move(
+                RowMove {
+                    source: 0,
+                    anchor: 1,
+                    after: false
+                },
+                &[],
+                &[]
+            ),
+            None
+        );
     }
 
     #[test]

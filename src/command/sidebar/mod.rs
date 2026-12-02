@@ -37,6 +37,7 @@ mod navigation;
 mod pins;
 mod placed;
 mod preferences;
+mod reorder;
 mod rex_panes;
 mod runtime;
 mod session_state;

@@ -401,6 +401,17 @@ fn handle_key_press(
         }
         (KeyCode::Char('z'), _) => app.toggle_sleeping(),
         (KeyCode::Char('p'), _) => app.toggle_pin(),
+        (KeyCode::Char('J'), _) => {
+            if let Some(row_move) = app.key_move(1) {
+                app.move_row(row_move);
+            }
+        }
+        (KeyCode::Char('K'), _) => {
+            if let Some(row_move) = app.key_move(-1) {
+                app.move_row(row_move);
+            }
+        }
+        (KeyCode::Char('='), _) => app.clear_manual_order(),
         (KeyCode::Char('f'), _) => app.toggle_filter_mode(),
         (KeyCode::Char('t'), _) => app.toggle_grouping(),
         (KeyCode::Char('s'), _) => app.toggle_selected_group(),

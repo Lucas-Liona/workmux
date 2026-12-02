@@ -2158,6 +2158,7 @@ mod tests {
                     boot_id: Some("1700000000:42".to_string()),
                 },
             ],
+            sidebar_order: vec!["main:wm-api".to_string()],
         };
 
         store.save_settings(&settings).unwrap();
@@ -2168,6 +2169,7 @@ mod tests {
         assert_eq!(loaded.preview_size, settings.preview_size);
         assert_eq!(loaded.last_pane_id, settings.last_pane_id);
         assert_eq!(loaded.sidebar_pins, settings.sidebar_pins);
+        assert_eq!(loaded.sidebar_order, settings.sidebar_order);
     }
 
     #[test]
@@ -2196,6 +2198,7 @@ mod tests {
         assert_eq!(loaded.sidebar_height, None);
         assert_eq!(loaded.last_pane_id.as_deref(), Some("%5"));
         assert!(loaded.sidebar_pins.is_empty());
+        assert!(loaded.sidebar_order.is_empty());
     }
 
     #[test]

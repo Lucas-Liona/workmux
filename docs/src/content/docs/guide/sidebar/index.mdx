@@ -123,6 +123,10 @@ sidebar:
   # Let `p` pin agents into a group on top that `sort` leaves alone
   # (default: true; global config only)
   pinning: true
+
+  # Let `J`/`K` and a mouse drag set a manual row order, and `=` go back to
+  # `sort` (default: true; global config only)
+  reorder: true
 ```
 
 For a horizontal top bar:
@@ -198,6 +202,8 @@ as many configured lines as the current height allows.
   well with the `{window_index}` token.
 
 Pinned agents sit above all of these. See [Pinned agents](#pinned-agents).
+A manual order, once set, outranks `sort` below them. See
+[Moving rows](#moving-rows).
 
 ## Grouping
 
@@ -333,6 +339,8 @@ it the way you move to any multiplexer pane, or click it.
 | `S`     | Fold/unfold every group   |
 | `z`     | Toggle sleeping on agent  |
 | `p`     | Pin/unpin agent's window  |
+| `J`/`K` | Move agent down/up        |
+| `=`     | Back to `sort` order      |
 | `?`     | Show these keys           |
 | `q`     | Open quit confirmation    |
 
@@ -404,6 +412,21 @@ agents first but draws no header.
 
 Set `pinning: false` in the global config to drop the section and the key;
 saved pins are kept for when it is turned back on.
+
+### Moving rows
+
+`J` moves the selected agent one row down and `K` one row up, inside its
+section: the pinned group, its project or session group, or the rows below the
+pins. A header stops it. Inside the pinned group the move changes the pin
+order. Below it, the first move freezes the rows as they are drawn into a
+manual order and then applies the move; from then on that order outranks
+`sort` (sleeping agents no longer sink either), and agents started later
+follow the ones it names, in `sort` order. Press `=` to drop the manual order
+and let `sort` decide again; pins stay.
+
+The order names windows (`session:window`) like pins do, lives in
+`settings.json` and survives a restart. Set `reorder: false` in the global
+config to turn the keys off and ignore a saved order without deleting it.
 
 ## Agent navigation hotkeys
 

@@ -35,6 +35,7 @@ Each agent row displays:
 | `j`/`k` | Navigate up/down          |
 | `Enter` | Run the configured action |
 | `o`     | Focus the agent pane      |
+| `e`     | Grow/shrink the tile      |
 | `g`/`G` | Jump to first/last        |
 | `v`     | Toggle layout mode        |
 | `f`     | Toggle session filter     |
@@ -100,6 +101,9 @@ sidebar:
   # width: "15%"
   layout: tiles # left only: "compact" or "tiles" (default)
   enter_action: focus # "focus" (default) or "select"
+  hover: expand # rest the pointer on a tile to grow it: "expand" (default) or "off"
+  hover_delay_ms: 300 # rest before a tile grows
+  hover_linger_ms: 5000 # no motion for this long shrinks it; 0 waits for motion elsewhere
   git_status: true # collect Git status and GitHub PR/check data (default)
   dim_stale: true # dim stale agents using stale_after
   group_by: project # "project" or "session"; unset keeps one flat list

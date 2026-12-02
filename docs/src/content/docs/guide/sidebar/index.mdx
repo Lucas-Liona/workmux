@@ -106,6 +106,14 @@ sidebar:
   # keeping focus in the sidebar.
   enter_action: focus
 
+  # Rest the pointer on a tile to grow it in place and show what it cut off:
+  # "expand" (default) or "off". hover_delay_ms is the rest before it grows;
+  # hover_linger_ms closes it after that long without motion (0: only when the
+  # pointer moves to another row)
+  hover: expand
+  hover_delay_ms: 300
+  hover_linger_ms: 5000
+
   # Dim stale agents (default: true; uses the shared stale_after threshold)
   dim_stale: true
 
@@ -317,6 +325,7 @@ it the way you move to any multiplexer pane, or click it.
 | `j`/`k` | Navigate up/down          |
 | `Enter` | Run the configured action |
 | `o`     | Focus the agent pane      |
+| `e`     | Grow/shrink the tile      |
 | `g`/`G` | Jump to first/last        |
 | `v`     | Toggle layout mode        |
 | `f`     | Toggle session filter     |
@@ -333,6 +342,16 @@ With `enter_action: select`, Enter shows the agent's window and focuses that
 window's sidebar. This keeps `j`/`k` available for scanning; press `o` when you
 want to enter the selected agent pane. If the target window has no sidebar,
 Enter falls back to focusing its agent pane. Mouse clicks always focus the pane.
+
+### Hover
+
+Tiles cut text that does not fit. Rest the pointer on a tile and, after
+`hover_delay_ms`, it grows in place: every line wraps at full width and the
+tiles below move down. Moving to another row shrinks it at once. tmux does not
+tell the sidebar when the pointer leaves it, so the last column counts as its
+edge, and a grown tile shrinks after `hover_linger_ms` without pointer motion.
+`e` grows or shrinks the selected tile from the keyboard. Clicks and the wheel
+work as usual on a grown tile. Compact rows and the top bar do not grow.
 
 ### Session filter
 

@@ -538,6 +538,17 @@ pub enum SidebarEnterAction {
     Select,
 }
 
+/// What resting the pointer on a sidebar tile does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarHover {
+    /// Grow the tile in place to show every field it cut off.
+    #[default]
+    Expand,
+    /// Ignore the pointer unless it clicks or scrolls.
+    Off,
+}
+
 /// A named sidebar scope. Lists and filter fields are combined with OR.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -609,6 +620,19 @@ pub struct SidebarConfig {
     /// Default: "focus".
     pub enter_action: Option<SidebarEnterAction>,
 
+    /// Resting the pointer on a tile: "expand" or "off". Default: "expand".
+    pub hover: Option<SidebarHover>,
+
+    /// Milliseconds the pointer rests on a tile before it expands, so a sweep
+    /// across the sidebar does not make the list jump. Default: 300.
+    pub hover_delay_ms: Option<u64>,
+
+    /// Milliseconds without pointer motion before a hovered tile closes again.
+    /// tmux tells the sidebar nothing when the pointer leaves it, so this is
+    /// what closes a tile left open. 0 keeps it open until the pointer moves
+    /// elsewhere in the sidebar. Default: 5000.
+    pub hover_linger_ms: Option<u64>,
+
     /// Horizontal bar configuration.
     #[serde(default)]
     pub horizontal: HorizontalSidebarConfig,
@@ -647,6 +671,23 @@ impl SidebarConfig {
 
     pub fn git_status(&self) -> bool {
         self.git_status.unwrap_or(true)
+    }
+
+    pub fn hover(&self) -> SidebarHover {
+        self.hover.unwrap_or_default()
+    }
+
+    pub fn hover_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.hover_delay_ms.unwrap_or(300))
+    }
+
+    /// How long a hovered tile stays open without pointer motion, or `None`
+    /// to keep it open until the pointer moves elsewhere in the sidebar.
+    pub fn hover_linger(&self) -> Option<std::time::Duration> {
+        match self.hover_linger_ms.unwrap_or(5000) {
+            0 => None,
+            ms => Some(std::time::Duration::from_millis(ms)),
+        }
     }
 
     pub fn dim_stale(&self) -> bool {
@@ -3358,6 +3399,15 @@ impl Config {
             height: project.sidebar.height.or(self.sidebar.height),
             layout: project.sidebar.layout.or(self.sidebar.layout),
             enter_action: project.sidebar.enter_action.or(self.sidebar.enter_action),
+            hover: project.sidebar.hover.or(self.sidebar.hover),
+            hover_delay_ms: project
+                .sidebar
+                .hover_delay_ms
+                .or(self.sidebar.hover_delay_ms),
+            hover_linger_ms: project
+                .sidebar
+                .hover_linger_ms
+                .or(self.sidebar.hover_linger_ms),
             horizontal: HorizontalSidebarConfig {
                 item_width: project
                     .sidebar
@@ -3949,6 +3999,15 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 #   # its window while keeping focus in the sidebar. Press 'o' to focus the pane.
 #   enter_action: focus
 #
+#   # Resting the pointer on a tile grows it in place to show what it cut off
+#   # ("expand", default) or does nothing ("off"). 'e' does the same for the
+#   # selected tile. The tile opens after hover_delay_ms and, since tmux does
+#   # not report the pointer leaving the sidebar, closes after hover_linger_ms
+#   # without motion (0: only when the pointer moves to another row).
+#   hover: expand
+#   hover_delay_ms: 300
+#   hover_linger_ms: 5000
+#
 #   # Row ordering: "recency" (default), "priority" or "window".
 #   sort: recency
 #
@@ -4120,9 +4179,9 @@ mod tests {
         ContainerDevice, DEFAULT_AGENT_COLUMNS, DEFAULT_WORKTREE_COLUMNS, DashboardLayout,
         ExtraMount, FileConfig, LayoutConfig, LimaConfig, NODE_MODULES_CLEANUP_SCRIPT,
         NetworkConfig, NetworkPolicy, PaneConfig, SandboxConfig, SandboxRuntime, SandboxTarget,
-        SidebarEnterAction, SidebarHeight, SidebarPosition, SidebarWidth, SplitDirection,
-        ToolchainMode, WindowPlacement, WorktreeColumn, is_agent_command, validate_domain,
-        validate_group_add_entry, validate_layouts_config,
+        SidebarEnterAction, SidebarHeight, SidebarHover, SidebarPosition, SidebarWidth,
+        SplitDirection, ToolchainMode, WindowPlacement, WorktreeColumn, is_agent_command,
+        validate_domain, validate_group_add_entry, validate_layouts_config,
     };
     use super::{DashboardConfig, InputExitKey, RemoteConfig, RemoteIsolation};
     use crate::test_support;
@@ -5207,6 +5266,33 @@ sidebar:
         );
 
         assert!(serde_yaml::from_str::<Config>("sidebar:\n  enter_action: preview\n").is_err());
+    }
+
+    #[test]
+    fn sidebar_hover_defaults_to_expand_and_merges_per_field() {
+        use std::time::Duration;
+        let default = Config::default();
+        assert_eq!(default.sidebar.hover(), SidebarHover::Expand);
+        assert_eq!(default.sidebar.hover_delay(), Duration::from_millis(300));
+        assert_eq!(default.sidebar.hover_linger(), Some(Duration::from_secs(5)));
+
+        let global: Config = serde_yaml::from_str(
+            "sidebar:\n  hover: off\n  hover_delay_ms: 0\n  hover_linger_ms: 0\n",
+        )
+        .unwrap();
+        assert_eq!(global.sidebar.hover(), SidebarHover::Off);
+        assert_eq!(global.sidebar.hover_delay(), Duration::ZERO);
+        // Zero linger keeps a hovered tile open until the pointer moves on.
+        assert_eq!(global.sidebar.hover_linger(), None);
+
+        let project: Config =
+            serde_yaml::from_str("sidebar:\n  hover: expand\n  hover_delay_ms: 150\n").unwrap();
+        let merged = global.merge(project);
+        assert_eq!(merged.sidebar.hover(), SidebarHover::Expand);
+        assert_eq!(merged.sidebar.hover_delay(), Duration::from_millis(150));
+        assert_eq!(merged.sidebar.hover_linger(), None);
+
+        assert!(serde_yaml::from_str::<Config>("sidebar:\n  hover: popup\n").is_err());
     }
 
     #[test]

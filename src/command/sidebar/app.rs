@@ -1421,6 +1421,11 @@ impl SidebarApp {
     }
 
     /// The expand key: grow or shrink the selected tile.
+    /// A mouse button went down in the sidebar: see `Hover::hold`.
+    pub fn hover_press(&mut self) -> bool {
+        self.hover.hold()
+    }
+
     pub fn toggle_hover_selected(&mut self) {
         if !self.hover_applies() {
             return;

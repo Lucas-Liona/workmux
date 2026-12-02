@@ -67,6 +67,19 @@ impl Hover {
         self.open.as_ref().map(|(pane, _)| pane.as_str())
     }
 
+    /// A button went down. A drag sends no motion, so a rest still counting
+    /// down, or a pointer-grown tile's linger, would shift the rows under it:
+    /// drop the rest and close what the pointer grew. A tile grown with the
+    /// key stays. Returns whether the grown tile changed.
+    pub fn hold(&mut self) -> bool {
+        self.pending = None;
+        if matches!(self.open, Some((_, Opener::Pointer))) {
+            self.open = None;
+            return true;
+        }
+        false
+    }
+
     /// The pointer moved over `pane`'s tile, or over anything else when
     /// `None`. Returns whether the grown tile changed.
     pub fn pointer_over(&mut self, pane: Option<&str>, now: Instant) -> bool {
@@ -172,6 +185,38 @@ mod tests {
 
     fn hover() -> Hover {
         Hover::new(SidebarHover::Expand, DELAY, Some(LINGER))
+    }
+
+    #[test]
+    fn a_press_closes_a_tile_the_pointer_grew() {
+        let t = Instant::now();
+        let mut hover = hover();
+        hover.pointer_over(Some("%1"), t);
+        hover.advance(t + DELAY);
+
+        assert!(hover.hold());
+        assert_eq!(hover.open_pane(), None);
+    }
+
+    #[test]
+    fn a_press_leaves_a_tile_the_key_grew() {
+        let mut hover = hover();
+        hover.toggle("%1");
+
+        assert!(!hover.hold());
+        assert_eq!(hover.open_pane(), Some("%1"));
+    }
+
+    #[test]
+    fn a_press_cancels_a_rest_before_it_grows() {
+        let t = Instant::now();
+        let mut hover = hover();
+        hover.pointer_over(Some("%1"), t);
+
+        assert!(!hover.hold());
+        assert!(!hover.advance(t + DELAY * 2));
+        assert_eq!(hover.open_pane(), None);
+        assert_eq!(hover.deadline(), None);
     }
 
     #[test]

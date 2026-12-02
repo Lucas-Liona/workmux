@@ -350,6 +350,7 @@ fn handle_mouse(app: &mut SidebarApp, mouse: crossterm::event::MouseEvent, now: 
     match mouse.kind {
         MouseEventKind::Moved => return app.pointer_moved(mouse.column, mouse.row, now),
         MouseEventKind::Down(MouseButton::Left) => {
+            app.hover_press();
             if let Some(group) = app.hit_test_toggle(mouse.column, mouse.row) {
                 app.toggle_group(&group);
             } else if let Some(idx) = app.hit_test(mouse.column, mouse.row) {
@@ -610,6 +611,32 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    fn pressed(column: u16, row: u16) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_press_closes_the_tile_the_pointer_grew_but_not_one_the_key_grew() {
+        let mut app = tile_app_with_one_agent();
+        let t = Instant::now();
+        handle_mouse(&mut app, moved(5, 1), t);
+        assert!(app.advance_hover(t + Duration::from_secs(1)));
+        assert!(app.hover_expanded(0));
+
+        // Below the tiles, so the press focuses nothing.
+        handle_mouse(&mut app, pressed(5, 7), t);
+        assert!(!app.hover_expanded(0));
+
+        handle_key_press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        handle_mouse(&mut app, pressed(5, 7), t);
+        assert!(app.hover_expanded(0));
     }
 
     #[test]

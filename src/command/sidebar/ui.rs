@@ -555,8 +555,11 @@ fn help_entries(app: &SidebarApp) -> Vec<(&'static str, &'static str)> {
         ("f", "session filter"),
         ("V", "views on/off"),
         ("z", "sleep"),
-        ("q", "quit"),
     ]);
+    if app.pinning {
+        entries.push(("p", "pin"));
+    }
+    entries.push(("q", "quit"));
     entries
 }
 
@@ -1854,6 +1857,17 @@ mod tests {
 
         app.enter_action = crate::config::SidebarEnterAction::Select;
         assert!(help_entries(&app).contains(&("enter", "show window")));
+    }
+
+    #[test]
+    fn help_lists_the_pin_key_only_while_pinning_is_on() {
+        let mut app = SidebarApp::test_with_template_error(TemplateError {
+            location: String::new(),
+            message: String::new(),
+        });
+        assert!(help_entries(&app).contains(&("p", "pin")));
+        app.pinning = false;
+        assert!(!help_entries(&app).iter().any(|(key, _)| *key == "p"));
     }
 
     fn tile_fixture() -> SidebarApp {

@@ -254,6 +254,10 @@ pub struct GlobalSettings {
     /// Whether the user has answered the sidebar hint.
     #[serde(default)]
     pub sidebar_hint_dismissed: bool,
+
+    /// Pinned sidebar agents as `session:window`, in the order they were pinned.
+    #[serde(default)]
+    pub sidebar_pins: Vec<String>,
 }
 
 /// Tracks which pane last-done navigated to, so repeated presses cycle

@@ -324,6 +324,7 @@ pub fn run() -> Result<()> {
                 collapse_stale,
                 stale_threshold_secs,
                 git_status_enabled,
+                pinning,
             ) = {
                 let cfg = config.lock().unwrap();
                 (
@@ -334,6 +335,7 @@ pub fn run() -> Result<()> {
                     cfg.sidebar.collapse_stale(),
                     cfg.stale_after_secs(),
                     cfg.sidebar.git_status(),
+                    cfg.sidebar.pinning(),
                 )
             };
             // Folding is part of the grouped presentation: a flat list shows
@@ -363,6 +365,11 @@ pub fn run() -> Result<()> {
                     pr_statuses: snapshot_status_cache(git_status_enabled, &pr_cache),
                     check_statuses: snapshot_status_cache(git_status_enabled, &check_cache),
                     sleeping_pane_ids: tmux_state.prefs.sleeping_panes.clone(),
+                    pins: if pinning {
+                        super::pins::saved()
+                    } else {
+                        Vec::new()
+                    },
                 },
                 &mut inactivity_tracker,
                 &last_interrupted,

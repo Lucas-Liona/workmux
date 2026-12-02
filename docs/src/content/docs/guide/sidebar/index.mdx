@@ -119,6 +119,10 @@ sidebar:
   # While grouped, fold each group's stale agents behind a toggle
   # (default: true)
   collapse_stale: true
+
+  # Let `p` pin agents into a group on top that `sort` leaves alone
+  # (default: true; global config only)
+  pinning: true
 ```
 
 For a horizontal top bar:
@@ -192,6 +196,8 @@ as many configured lines as the current height allows.
   it stop progressing.
 - `window`: tmux window order, which keeps rows still while agents work. Pairs
   well with the `{window_index}` token.
+
+Pinned agents sit above all of these. See [Pinned agents](#pinned-agents).
 
 ## Grouping
 
@@ -326,6 +332,7 @@ it the way you move to any multiplexer pane, or click it.
 | `s`     | Toggle the current fold   |
 | `S`     | Fold/unfold every group   |
 | `z`     | Toggle sleeping on agent  |
+| `p`     | Pin/unpin agent's window  |
 | `?`     | Show these keys           |
 | `q`     | Open quit confirmation    |
 
@@ -375,6 +382,24 @@ actual status. Under `group_by` they sink to the bottom of their own group.
 `sort: window` is the exception: it keeps every agent in window order, sleeping
 ones included. This is useful for temporarily deprioritizing agents you don't
 need to monitor. Press `z` again to wake them up.
+
+### Pinned agents
+
+Select an agent and press `p` to pin it. Pinned agents leave their place in the
+list, and their group under `group_by`, for a `PINNED` section at the top,
+headed with its count. `sort` does not reorder that section: it keeps the order
+you pinned in. In a list without `group_by`, the agents below it get a `LIVE`
+header so the two sections stay apart. Press `p` again to unpin.
+
+A pin names the agent's session and window (`session:window`), not its pane, so
+every pane of a pinned window is pinned, and the pin still applies after a
+multiplexer restart brings the window back under the same name. Pins are kept
+in `settings.json` and shared by every sidebar. A pin whose window is gone does
+nothing until the window returns. The top bar keeps pinned agents first but
+draws no header.
+
+Set `pinning: false` in the global config to drop the section and the key;
+saved pins are kept for when it is turned back on.
 
 ## Agent navigation hotkeys
 

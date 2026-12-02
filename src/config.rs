@@ -638,6 +638,10 @@ pub struct SidebarConfig {
     /// a single line instead of a full tile. Part of the grouped presentation,
     /// so it has no effect while grouping is off. Default: true.
     pub collapse_stale: Option<bool>,
+
+    /// Let `p` pin agents into a group above the rest, which `sort` leaves
+    /// alone. Off hides the group and the key; saved pins are kept. Default: true.
+    pub pinning: Option<bool>,
 }
 
 impl SidebarConfig {
@@ -658,6 +662,10 @@ impl SidebarConfig {
     /// is on.
     pub fn collapse_stale(&self) -> bool {
         self.collapse_stale.unwrap_or(true)
+    }
+
+    pub fn pinning(&self) -> bool {
+        self.pinning.unwrap_or(true)
     }
 
     /// Grouping asked for by config, with `none` resolved. Grouping is opt in:
@@ -3387,6 +3395,9 @@ impl Config {
                 .sidebar
                 .collapse_stale
                 .or(self.sidebar.collapse_stale),
+            // One daemon orders every sidebar on the server, so pinning is
+            // read from global config only, like `git_status`.
+            pinning: self.sidebar.pinning,
         };
 
         // Sandbox config: per-field override with nested struct merging
@@ -3963,6 +3974,10 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 #   # While grouped, fold each group's stale agents behind a toggle and move
 #   # groups holding nothing but stale agents below the rest. Default: true.
 #   collapse_stale: true
+#
+#   # Let 'p' pin agents into a group on top that `sort` leaves alone. Pins are
+#   # kept in settings.json and survive a restart. Default: true.
+#   pinning: true
 #
 #   horizontal:
 #     item_width: 24  # horizontal chip width in columns, clamped 12-80
@@ -5236,6 +5251,16 @@ sidebar:
         assert_eq!(merged.sidebar.width, Some(SidebarWidth::Absolute(40)));
         assert_eq!(merged.sidebar.height, Some(SidebarHeight::Absolute(4)));
         assert_eq!(merged.sidebar.horizontal.item_width, Some(36));
+    }
+
+    #[test]
+    fn sidebar_pinning_is_on_by_default_and_global_only() {
+        assert!(Config::default().sidebar.pinning());
+        let off: Config = serde_yaml::from_str("sidebar:\n  pinning: false\n").unwrap();
+        assert!(!off.sidebar.pinning());
+
+        let project: Config = serde_yaml::from_str("sidebar:\n  pinning: true\n").unwrap();
+        assert!(!off.merge(project).sidebar.pinning());
     }
 
     #[test]

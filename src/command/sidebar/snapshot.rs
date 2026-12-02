@@ -55,6 +55,10 @@ pub struct SidebarSnapshot {
     /// Pane IDs of agents manually marked as sleeping by the user.
     #[serde(default)]
     pub sleeping_pane_ids: HashSet<String>,
+    /// Pane IDs of pinned agents. The daemon orders them first, so they are
+    /// the leading run of `agents`.
+    #[serde(default)]
+    pub pinned_pane_ids: HashSet<String>,
     /// Grouping the daemon ordered `agents` with, if any. Clients render the
     /// grouping the daemon sorted by rather than re-deriving it from config.
     #[serde(default)]
@@ -311,6 +315,8 @@ pub(crate) struct SnapshotInputs {
     pub check_statuses: HashMap<PathBuf, CheckPathEntry>,
     pub sleeping_pane_ids: HashSet<String>,
     pub interrupted_pane_ids: HashSet<String>,
+    /// Pin keys (`session:window`) in pin order. Empty when pinning is off.
+    pub pins: Vec<String>,
 }
 
 /// Build a snapshot from reconciled agents and tmux state.
@@ -337,6 +343,7 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         check_statuses,
         sleeping_pane_ids,
         interrupted_pane_ids,
+        pins,
     } = input;
 
     let done_icon = status_icons.done();
@@ -393,6 +400,8 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         stale_threshold_secs,
     };
     order_agents(&mut agents, group_by, sort, now, &staleness, collapse_stale);
+    // After the sort, so the pinned group keeps pin order whatever `sort` says.
+    let pinned_pane_ids = super::pins::pin_to_top(&mut agents, &pins);
 
     // Prune sleeping set to only include live agents
     let live_sleeping: HashSet<String> = sleeping_pane_ids
@@ -443,6 +452,7 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         check_statuses,
         interrupted_pane_ids,
         sleeping_pane_ids: live_sleeping,
+        pinned_pane_ids,
         group_by,
         expanded_groups,
         stale_pane_ids,
@@ -706,6 +716,54 @@ mod tests {
             ordered(NOW, by_session, SidebarSort::Window, &[], &[]),
             ["%2", "%4", "%5", "%1", "%3"]
         );
+    }
+
+    #[test]
+    fn pins_lead_whatever_the_sort_and_grouping() {
+        for group_by in [
+            None,
+            Some(SidebarGroupBy::Project),
+            Some(SidebarGroupBy::Session),
+        ] {
+            for sort in [
+                SidebarSort::Recency,
+                SidebarSort::Priority,
+                SidebarSort::Window,
+            ] {
+                let fixture = || {
+                    let mut agents = grouping_fixture(NOW);
+                    for a in &mut agents {
+                        a.window_name = format!("w{}", a.pane_id.trim_start_matches('%'));
+                    }
+                    agents
+                };
+                let unpinned = build_snapshot(SnapshotInputs {
+                    agents: fixture(),
+                    sort,
+                    group_by,
+                    ..Default::default()
+                });
+                let pinned = build_snapshot(SnapshotInputs {
+                    agents: fixture(),
+                    sort,
+                    group_by,
+                    pins: vec!["beta:w3".to_string(), "alpha:w4".to_string()],
+                    ..Default::default()
+                });
+                let rest: Vec<String> = order(&unpinned.agents)
+                    .into_iter()
+                    .filter(|pane| pane != "%3" && pane != "%4")
+                    .collect();
+                let mut expected = vec!["%3".to_string(), "%4".to_string()];
+                expected.extend(rest);
+                assert_eq!(order(&pinned.agents), expected, "{group_by:?} {sort:?}");
+                assert_eq!(
+                    pinned.pinned_pane_ids,
+                    HashSet::from(["%3".to_string(), "%4".to_string()])
+                );
+                assert!(unpinned.pinned_pane_ids.is_empty());
+            }
+        }
     }
 
     #[test]

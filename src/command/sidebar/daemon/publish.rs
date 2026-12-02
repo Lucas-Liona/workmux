@@ -60,6 +60,7 @@ fn snapshots_equal(left: &SidebarSnapshot, right: &SidebarSnapshot) -> bool {
         check_statuses: _,
         interrupted_pane_ids: _,
         sleeping_pane_ids: _,
+        pinned_pane_ids: _,
         group_by: _,
         expanded_groups: _,
         stale_pane_ids: _,
@@ -81,6 +82,7 @@ fn snapshots_equal(left: &SidebarSnapshot, right: &SidebarSnapshot) -> bool {
         && left.check_statuses == right.check_statuses
         && left.interrupted_pane_ids == right.interrupted_pane_ids
         && left.sleeping_pane_ids == right.sleeping_pane_ids
+        && left.pinned_pane_ids == right.pinned_pane_ids
         && left.group_by == right.group_by
         && left.expanded_groups == right.expanded_groups
         && left.stale_pane_ids == right.stale_pane_ids
@@ -251,6 +253,7 @@ pub(super) struct TickInput {
     pub(super) pr_statuses: HashMap<PathBuf, PrPathEntry>,
     pub(super) check_statuses: HashMap<PathBuf, CheckPathEntry>,
     pub(super) sleeping_pane_ids: HashSet<String>,
+    pub(super) pins: Vec<String>,
 }
 
 /// A state-file write to apply after computing the tick.
@@ -300,6 +303,7 @@ pub(super) fn compute_tick(
         pr_statuses,
         check_statuses,
         sleeping_pane_ids,
+        pins,
     } = input;
 
     // Phase 1: Inactivity detection
@@ -351,6 +355,7 @@ pub(super) fn compute_tick(
         check_statuses,
         sleeping_pane_ids,
         interrupted_pane_ids: interrupted.clone(),
+        pins,
     });
 
     // Phase 4: Determine runtime write side effect
@@ -431,6 +436,7 @@ mod tests {
             check_statuses: HashMap::new(),
             interrupted_pane_ids: HashSet::new(),
             sleeping_pane_ids: HashSet::new(),
+            pinned_pane_ids: HashSet::new(),
             agents: Vec::new(),
             config_version: 0,
         }
@@ -782,6 +788,7 @@ mod tests {
                     pr_statuses: HashMap::new(),
                     check_statuses: HashMap::new(),
                     sleeping_pane_ids: HashSet::new(),
+                    pins: Vec::new(),
                 },
                 tracker,
                 last,

@@ -34,6 +34,7 @@ mod daemon_ctrl;
 mod fsevent;
 mod host;
 mod navigation;
+mod pins;
 mod placed;
 mod preferences;
 mod rex_panes;

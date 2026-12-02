@@ -344,6 +344,10 @@ pub struct SidebarApp {
     pub interrupted_pane_ids: std::collections::HashSet<String>,
     /// Pane IDs of agents manually marked as sleeping by the user.
     pub sleeping_pane_ids: std::collections::HashSet<String>,
+    /// Pane IDs of pinned agents, the leading run of `agents`.
+    pub pinned_pane_ids: std::collections::HashSet<String>,
+    /// Whether `p` pins (`sidebar.pinning`).
+    pub pinning: bool,
     /// Parsed sidebar templates.
     pub templates: ParsedTemplates,
     /// Most recent template parse failure, shown in the sidebar until fixed.
@@ -427,6 +431,8 @@ impl SidebarApp {
             check_statuses: HashMap::new(),
             interrupted_pane_ids: std::collections::HashSet::new(),
             sleeping_pane_ids: std::collections::HashSet::new(),
+            pinned_pane_ids: std::collections::HashSet::new(),
+            pinning: true,
             templates: ParsedTemplates {
                 compact: parse_line("{primary}").unwrap(),
                 tiles: vec![parse_line("{primary}").unwrap()],
@@ -523,6 +529,8 @@ impl SidebarApp {
             check_statuses: HashMap::new(),
             interrupted_pane_ids: std::collections::HashSet::new(),
             sleeping_pane_ids: std::collections::HashSet::new(),
+            pinned_pane_ids: std::collections::HashSet::new(),
+            pinning: config.sidebar.pinning(),
             templates,
             template_error,
             agent_icons,
@@ -570,6 +578,7 @@ impl SidebarApp {
         self.check_statuses = snapshot.check_statuses;
         self.interrupted_pane_ids = snapshot.interrupted_pane_ids;
         self.sleeping_pane_ids = snapshot.sleeping_pane_ids;
+        self.pinned_pane_ids = snapshot.pinned_pane_ids;
 
         // Track whether the host window and its sidebar pane are active.
         self.host_window_active = if let Some(identity) = &self.host_identity {
@@ -729,6 +738,7 @@ impl SidebarApp {
         self.dim_stale = cfg.sidebar.dim_stale();
         self.enter_action = cfg.sidebar.enter_action();
         self.configured_group_by = cfg.sidebar.group_by();
+        self.pinning = cfg.sidebar.pinning();
     }
 
     /// Whether to offer the grouping hint on this frame.
@@ -877,14 +887,40 @@ impl SidebarApp {
 
     /// Rebuild presentation rows from the current (already filtered) agents.
     ///
-    /// Headers and folds appear only in vertical sidebars with grouping
-    /// active; the horizontal bar and the flat list keep one row per agent, so
-    /// row indices equal agent indices.
+    /// Headers and folds appear only in vertical sidebars, with grouping
+    /// active or agents pinned; the horizontal bar and an unpinned flat list
+    /// keep one row per agent, so row indices equal agent indices. Pinned
+    /// agents lead under their own header and leave their groups.
     pub(crate) fn rebuild_rows(&mut self) {
+        let vertical = self.position != SidebarPosition::Top;
+        let pin_count = if vertical {
+            self.agents
+                .iter()
+                .take_while(|agent| self.pinned_pane_ids.contains(&agent.pane_id))
+                .count()
+        } else {
+            0
+        };
+        let mut rows = Vec::with_capacity(self.agents.len() + 2);
+        if pin_count > 0 {
+            rows.push(SidebarRow::Header {
+                label: super::pins::PINNED_LABEL.to_string(),
+                count: pin_count,
+            });
+            rows.extend((0..pin_count).map(SidebarRow::Agent));
+        }
         let group_by = match self.group_by {
-            Some(mode) if self.position != SidebarPosition::Top => mode,
+            Some(mode) if vertical => mode,
             _ => {
-                self.rows = (0..self.agents.len()).map(SidebarRow::Agent).collect();
+                let rest = self.agents.len() - pin_count;
+                if pin_count > 0 && rest > 0 {
+                    rows.push(SidebarRow::Header {
+                        label: super::pins::UNPINNED_LABEL.to_string(),
+                        count: rest,
+                    });
+                }
+                rows.extend((pin_count..self.agents.len()).map(SidebarRow::Agent));
+                self.rows = rows;
                 self.rebuild_jump_numbers();
                 return;
             }
@@ -896,12 +932,11 @@ impl SidebarApp {
             .map(|agent| group_label(agent, group_by))
             .collect();
         let stale = self.stale_agents();
-        let mut rows = Vec::with_capacity(self.agents.len() + labels.len());
         let mut pinned_agents: Vec<usize> = Vec::new();
         // Row a group opens on, and whether it holds only stale agents. The
         // daemon already sorted those groups to the end.
         let mut groups: Vec<(usize, bool)> = Vec::new();
-        let mut start = 0;
+        let mut start = pin_count;
         while start < labels.len() {
             let count = labels[start..]
                 .iter()
@@ -1486,6 +1521,26 @@ impl SidebarApp {
         }
 
         // Signal daemon for immediate refresh (re-sort + broadcast)
+        super::daemon_ctrl::signal_daemon(&self.host);
+    }
+
+    /// Pin the selected agent's window, or unpin it. Pins go to settings.json,
+    /// so they are shared by every sidebar and survive a restart; the daemon
+    /// reorders on the signal.
+    pub fn toggle_pin(&mut self) {
+        if !self.pinning {
+            return;
+        }
+        let Some(key) = self
+            .selected_agent_idx()
+            .and_then(|i| self.agents.get(i))
+            .map(super::pins::pin_key)
+        else {
+            return;
+        };
+        if let Err(error) = super::pins::toggle_saved(&key) {
+            warn!(%error, "failed to persist sidebar pin");
+        }
         super::daemon_ctrl::signal_daemon(&self.host);
     }
 
@@ -2126,6 +2181,7 @@ mod tests {
             check_statuses: HashMap::new(),
             interrupted_pane_ids: std::collections::HashSet::new(),
             sleeping_pane_ids: std::collections::HashSet::new(),
+            pinned_pane_ids: std::collections::HashSet::new(),
             agents: vec![
                 selection_agent("%host-agent", "@host"),
                 selection_agent("%other-agent", "@other"),
@@ -2368,6 +2424,7 @@ mod grouping_tests {
             check_statuses: HashMap::new(),
             interrupted_pane_ids: std::collections::HashSet::new(),
             sleeping_pane_ids: std::collections::HashSet::new(),
+            pinned_pane_ids: std::collections::HashSet::new(),
             agents,
             config_version: 0,
         }
@@ -2401,6 +2458,97 @@ mod grouping_tests {
             ]
         );
         assert_eq!(app.selected_agent_idx(), Some(0));
+    }
+
+    fn pinned(mut snap: SidebarSnapshot, panes: &[&str]) -> SidebarSnapshot {
+        snap.pinned_pane_ids = panes.iter().map(|pane| (*pane).to_string()).collect();
+        snap
+    }
+
+    fn header(label: &str, count: usize) -> SidebarRow {
+        SidebarRow::Header {
+            label: label.to_string(),
+            count,
+        }
+    }
+
+    #[test]
+    fn pins_head_a_flat_list_and_the_rest_gets_its_own_header() {
+        let mut app = app();
+        app.apply_snapshot(pinned(snapshot(None, grouped_agents()), &["%1", "%2"]));
+        assert_eq!(
+            app.rows,
+            vec![
+                header(super::super::pins::PINNED_LABEL, 2),
+                SidebarRow::Agent(0),
+                SidebarRow::Agent(1),
+                header(super::super::pins::UNPINNED_LABEL, 1),
+                SidebarRow::Agent(2),
+            ]
+        );
+        // The selection lands on an agent, never a header, and the numbers
+        // follow the rows.
+        assert_eq!(app.selected_agent_idx(), Some(0));
+        assert_eq!(app.jump_numbers, vec![Some(0), Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn everything_pinned_needs_no_second_header() {
+        let mut app = app();
+        app.apply_snapshot(pinned(
+            snapshot(None, grouped_agents()),
+            &["%1", "%2", "%3"],
+        ));
+        assert_eq!(
+            app.rows,
+            vec![
+                header(super::super::pins::PINNED_LABEL, 3),
+                SidebarRow::Agent(0),
+                SidebarRow::Agent(1),
+                SidebarRow::Agent(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pinned_agent_leaves_its_group_for_the_pinned_one() {
+        let mut app = app();
+        // The daemon publishes pinned agents first: mobile's %3 leads.
+        let agents = vec![
+            agent("%3", "mobile", "alpha"),
+            agent("%1", "api", "alpha"),
+            agent("%2", "api", "beta"),
+        ];
+        app.apply_snapshot(pinned(
+            snapshot(Some(SidebarGroupBy::Project), agents),
+            &["%3"],
+        ));
+        assert_eq!(
+            app.rows,
+            vec![
+                header(super::super::pins::PINNED_LABEL, 1),
+                SidebarRow::Agent(0),
+                header("api", 2),
+                SidebarRow::Agent(1),
+                SidebarRow::Agent(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_top_bar_draws_no_pin_header() {
+        let mut app = app();
+        let mut snap = pinned(snapshot(None, grouped_agents()), &["%1"]);
+        snap.position = SidebarPosition::Top;
+        app.apply_snapshot(snap);
+        assert_eq!(
+            app.rows,
+            vec![
+                SidebarRow::Agent(0),
+                SidebarRow::Agent(1),
+                SidebarRow::Agent(2)
+            ]
+        );
     }
 
     #[test]

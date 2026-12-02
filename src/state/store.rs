@@ -2118,6 +2118,7 @@ mod tests {
             sidebar_hint_version: None,
             sidebar_hint_since: None,
             sidebar_hint_dismissed: false,
+            sidebar_pins: vec!["main:wm-auth".to_string()],
         };
 
         store.save_settings(&settings).unwrap();
@@ -2127,6 +2128,7 @@ mod tests {
         assert_eq!(loaded.hide_stale, settings.hide_stale);
         assert_eq!(loaded.preview_size, settings.preview_size);
         assert_eq!(loaded.last_pane_id, settings.last_pane_id);
+        assert_eq!(loaded.sidebar_pins, settings.sidebar_pins);
     }
 
     #[test]
@@ -2154,6 +2156,7 @@ mod tests {
         assert_eq!(loaded.sidebar_width, Some(42));
         assert_eq!(loaded.sidebar_height, None);
         assert_eq!(loaded.last_pane_id.as_deref(), Some("%5"));
+        assert!(loaded.sidebar_pins.is_empty());
     }
 
     #[test]

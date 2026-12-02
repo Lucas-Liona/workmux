@@ -400,6 +400,7 @@ fn handle_key_press(
             }
         }
         (KeyCode::Char('z'), _) => app.toggle_sleeping(),
+        (KeyCode::Char('p'), _) => app.toggle_pin(),
         (KeyCode::Char('f'), _) => app.toggle_filter_mode(),
         (KeyCode::Char('t'), _) => app.toggle_grouping(),
         (KeyCode::Char('s'), _) => app.toggle_selected_group(),

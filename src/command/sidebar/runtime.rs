@@ -599,6 +599,7 @@ mod tests {
         app.select_index(0);
         app.list_area = ratatui::layout::Rect::new(0, 0, 23, 4);
         app.tile_heights = vec![4];
+        app.hover_layout_drawn();
         app
     }
 
@@ -637,6 +638,19 @@ mod tests {
             moved(22, 1),
             t + Duration::from_secs(1)
         ));
+        assert!(!app.hover_expanded(0));
+    }
+
+    #[test]
+    fn a_wheel_during_the_dwell_grows_nothing_before_the_list_is_drawn() {
+        let mut app = tile_app_with_one_agent();
+        let t = Instant::now();
+        handle_mouse(&mut app, moved(4, 1), t);
+        let mut wheel = moved(4, 1);
+        wheel.kind = MouseEventKind::ScrollDown;
+        handle_mouse(&mut app, wheel, t + Duration::from_millis(250));
+
+        assert!(!app.advance_hover(t + Duration::from_millis(300)));
         assert!(!app.hover_expanded(0));
     }
 

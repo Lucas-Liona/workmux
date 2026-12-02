@@ -88,6 +88,19 @@ impl Hover {
         self.advance(now) || closed
     }
 
+    pub fn pending_pane(&self) -> Option<&str> {
+        self.pending.as_ref().map(|(pane, _)| pane.as_str())
+    }
+
+    /// The list moved under a still pointer, which now rests on `pane`. A rest
+    /// on another tile than before starts its delay over.
+    pub fn retarget(&mut self, pane: Option<&str>, now: Instant) {
+        if self.pending.is_none() || self.pending_pane() == pane {
+            return;
+        }
+        self.pending = pane.map(|pane| (pane.to_string(), now + self.delay));
+    }
+
     /// The expand key on `pane`'s tile. Returns whether the grown tile changed.
     pub fn toggle(&mut self, pane: &str) -> bool {
         if self.mode == SidebarHover::Off {
@@ -127,6 +140,11 @@ impl Hover {
             self.open = Some((pane, Opener::Pointer));
             return true;
         }
+        self.close_if_lingered(now)
+    }
+
+    /// Close a pointer-opened tile whose linger has passed, growing nothing.
+    pub fn close_if_lingered(&mut self, now: Instant) -> bool {
         if self.linger_deadline().is_some_and(|at| at <= now) {
             self.open = None;
             return true;
@@ -294,6 +312,29 @@ mod tests {
         hover.toggle("%1");
         assert!(!hover.advance(t + DELAY));
         assert_eq!(hover.open_pane(), Some("%1"));
+    }
+
+    #[test]
+    fn a_rest_moved_onto_another_tile_starts_its_delay_over() {
+        let t = Instant::now();
+        let mut hover = hover();
+        hover.pointer_over(Some("%1"), t);
+
+        // The list moved under a still pointer: %2 is under it now.
+        let moved = t + Duration::from_millis(250);
+        hover.retarget(Some("%2"), moved);
+        assert!(!hover.advance(t + DELAY));
+        assert_eq!(hover.open_pane(), None);
+        assert!(hover.advance(moved + DELAY));
+        assert_eq!(hover.open_pane(), Some("%2"));
+
+        // Still over the same tile: the rest keeps its time.
+        hover.pointer_over(Some("%3"), t);
+        hover.retarget(Some("%3"), moved);
+        assert_eq!(hover.deadline(), Some(t + DELAY));
+        // Nothing under it any more: no rest at all.
+        hover.retarget(None, moved);
+        assert_eq!(hover.pending_pane(), None);
     }
 
     #[test]

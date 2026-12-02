@@ -1649,6 +1649,7 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
 
     let heights: Vec<_> = items.iter().map(ListItem::height).collect();
     app.tile_heights.clone_from(&heights);
+    app.hover_layout_drawn();
     // A grown tile holds the viewport, so hovering the bottom tile scrolls it
     // into view instead of pushing it off the end.
     let selected_row = app

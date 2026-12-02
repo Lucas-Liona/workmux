@@ -376,6 +376,11 @@ pub struct SidebarApp {
     pub view_name: Option<String>,
     /// Which tile is grown to show what it cut off.
     hover: Hover,
+    /// Pane cell of the last pointer motion, to re-check what a rest is on.
+    last_pointer: Option<(u16, u16)>,
+    /// The rows moved since they were last drawn, so hit testing still reads
+    /// the old layout and a rest must not grow anything yet.
+    hover_layout_stale: bool,
 }
 
 fn detect_terminal_theme_mode() -> ThemeMode {
@@ -454,6 +459,8 @@ impl SidebarApp {
             view_name: None,
             filter_mode: SidebarFilterMode::default(),
             hover: Hover::default(),
+            last_pointer: None,
+            hover_layout_stale: false,
         }
     }
 
@@ -545,12 +552,15 @@ impl SidebarApp {
                 config.sidebar.hover_delay(),
                 config.sidebar.hover_linger(),
             ),
+            last_pointer: None,
+            hover_layout_stale: false,
         })
     }
 
     /// Apply a snapshot received from the daemon.
     pub fn apply_snapshot(&mut self, snapshot: SidebarSnapshot) {
         self.has_loaded_snapshot = true;
+        self.hover_layout_stale = true;
 
         // Compute host agent index from the new snapshot first so that a
         // config_version bump anchors the reload to the *current* host path,
@@ -897,6 +907,7 @@ impl SidebarApp {
     /// active; the horizontal bar and the flat list keep one row per agent, so
     /// row indices equal agent indices.
     pub(crate) fn rebuild_rows(&mut self) {
+        self.hover_layout_stale = true;
         let group_by = match self.group_by {
             Some(mode) if self.position != SidebarPosition::Top => mode,
             _ => {
@@ -1138,6 +1149,7 @@ impl SidebarApp {
     /// inside a collapsed group falls back to the nearest agent still shown,
     /// so a selection is never lost to a row that is not rendered.
     fn select_agent(&mut self, agent_idx: Option<usize>) {
+        self.hover_layout_stale = true;
         let row = agent_idx.and_then(|idx| {
             self.row_of_agent(idx)
                 .or_else(|| self.nearest_agent_row(idx))
@@ -1207,6 +1219,7 @@ impl SidebarApp {
     /// Step `delta` selectable rows from the selection, wrapping when `wrap`
     /// is set.
     fn step_selection(&mut self, delta: isize, wrap: bool) {
+        self.hover_layout_stale = true;
         let rows = self.selectable_rows();
         if rows.is_empty() {
             return;
@@ -1391,14 +1404,20 @@ impl SidebarApp {
         if !self.hover_applies() {
             return false;
         }
+        self.last_pointer = Some((column, row));
+        let pane = self.hover_pane_at(column, row);
+        self.hover.pointer_over(pane.as_deref(), now)
+    }
+
+    /// Pane whose tile is drawn at a pane cell, for hover.
+    fn hover_pane_at(&self, column: u16, row: u16) -> Option<String> {
         // The pointer leaves the sidebar unannounced, so the last column,
         // which tiles leave blank, stands in for its edge.
-        let at_edge = column.saturating_add(1) >= self.list_area.right();
-        let pane = (!at_edge)
-            .then(|| self.hit_test(column, row))
-            .flatten()
-            .map(|idx| self.agents[idx].pane_id.clone());
-        self.hover.pointer_over(pane.as_deref(), now)
+        if column.saturating_add(1) >= self.list_area.right() {
+            return None;
+        }
+        self.hit_test(column, row)
+            .map(|idx| self.agents[idx].pane_id.clone())
     }
 
     /// The expand key: grow or shrink the selected tile.
@@ -1419,7 +1438,25 @@ impl SidebarApp {
             .flatten()
     }
 
+    /// The rows were just drawn, so hit testing matches the screen again.
+    pub fn hover_layout_drawn(&mut self) {
+        self.hover_layout_stale = false;
+    }
+
     pub fn advance_hover(&mut self, now: Instant) -> bool {
+        // A scroll or a re-sort can move another tile under a still pointer:
+        // grow only what is drawn under it now.
+        if let Some(pending) = self.hover.pending_pane() {
+            if self.hover_layout_stale {
+                return self.hover.close_if_lingered(now);
+            }
+            let under = self
+                .last_pointer
+                .and_then(|(column, row)| self.hover_pane_at(column, row));
+            if under.as_deref() != Some(pending) {
+                self.hover.retarget(under.as_deref(), now);
+            }
+        }
         self.hover.advance(now)
     }
 
@@ -2234,6 +2271,7 @@ mod tests {
         app.layout_mode = SidebarLayoutMode::Tiles;
         app.list_area = Rect::new(0, 0, 23, 8);
         app.tile_heights = vec![4, 4];
+        app.hover_layout_drawn();
         app
     }
 
@@ -2302,6 +2340,38 @@ mod tests {
             app.toggle_hover_selected();
             assert!(expanded_panes(&app).is_empty(), "{layout:?} {position:?}");
         }
+    }
+
+    #[test]
+    fn a_rest_grows_only_the_tile_drawn_under_the_pointer_after_a_reorder() {
+        let t = Instant::now();
+        let mut app = hover_app();
+        app.pointer_moved(5, 1, t);
+        let rested = app.agents[app.agent_of_row(0).unwrap()].pane_id.clone();
+
+        let mut reordered = selection_snapshot(&["%host-agent"]);
+        reordered.agents.retain(|agent| agent.pane_id != rested);
+        let moved = selection_snapshot(&["%host-agent"])
+            .agents
+            .into_iter()
+            .find(|agent| agent.pane_id == rested)
+            .unwrap();
+        reordered.agents.push(moved);
+        app.apply_snapshot(reordered);
+        let now_under = app.agents[app.agent_of_row(0).unwrap()].pane_id.clone();
+        assert_ne!(now_under, rested);
+
+        // The rows moved but have not been drawn yet: nothing grows.
+        assert!(!app.advance_hover(t + Duration::from_millis(300)));
+        assert!(expanded_panes(&app).is_empty());
+
+        // Drawn: the rest moves to the tile now under the pointer and waits again.
+        app.hover_layout_drawn();
+        let drawn = t + Duration::from_millis(310);
+        assert!(!app.advance_hover(drawn));
+        assert!(expanded_panes(&app).is_empty());
+        assert!(app.advance_hover(drawn + Duration::from_millis(300)));
+        assert_eq!(expanded_panes(&app), [now_under]);
     }
 
     #[test]

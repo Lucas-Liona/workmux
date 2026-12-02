@@ -146,6 +146,11 @@ pub fn run_sidebar() -> Result<()> {
         let timeout = last_pane_check
             .timeout(Instant::now())
             .map_or(timeout, |grace| timeout.min(grace));
+        // A resting pointer grows its tile, and a still one closes it, with no
+        // event to wake the loop.
+        let timeout = app.hover_deadline().map_or(timeout, |deadline| {
+            timeout.min(deadline.saturating_duration_since(Instant::now()))
+        });
 
         let first_event = match rx.recv_timeout(timeout) {
             Ok(ev) => Some(ev),
@@ -186,6 +191,10 @@ pub fn run_sidebar() -> Result<()> {
             })
         {
             quit_for_last_pane(&mut app);
+        }
+
+        if app.advance_hover(Instant::now()) {
+            needs_render = true;
         }
 
         // Process any pending resize whose debounce has elapsed
@@ -325,30 +334,38 @@ fn process_event(
         }
         AppEvent::Input(Event::Mouse(_)) if app.pending_exit => {}
         AppEvent::Input(Event::Mouse(mouse)) => {
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if let Some(group) = app.hit_test_toggle(mouse.column, mouse.row) {
-                        app.toggle_group(&group);
-                    } else if let Some(idx) = app.hit_test(mouse.column, mouse.row) {
-                        app.select_index(idx);
-                        app.focus_selected();
-                    }
-                }
-                MouseEventKind::ScrollUp => {
-                    app.scroll_up();
-                }
-                MouseEventKind::ScrollDown => {
-                    app.scroll_down();
-                }
-                _ => {}
-            }
-            *needs_render = true;
+            *needs_render |= handle_mouse(app, mouse, Instant::now());
         }
         AppEvent::Input(Event::Resize(cols, rows)) => {
             handle_resize_event(app, cols, rows, needs_render, needs_clear);
         }
         AppEvent::Input(_) => {}
     }
+}
+
+/// Act on a mouse event. Returns whether the sidebar needs a redraw: motion
+/// arrives on every pointer twitch, so it redraws only when a tile grows or
+/// shrinks.
+fn handle_mouse(app: &mut SidebarApp, mouse: crossterm::event::MouseEvent, now: Instant) -> bool {
+    match mouse.kind {
+        MouseEventKind::Moved => return app.pointer_moved(mouse.column, mouse.row, now),
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(group) = app.hit_test_toggle(mouse.column, mouse.row) {
+                app.toggle_group(&group);
+            } else if let Some(idx) = app.hit_test(mouse.column, mouse.row) {
+                app.select_index(idx);
+                app.focus_selected();
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            app.scroll_up();
+        }
+        MouseEventKind::ScrollDown => {
+            app.scroll_down();
+        }
+        _ => {}
+    }
+    true
 }
 
 fn handle_key_press(
@@ -389,6 +406,7 @@ fn handle_key_press(
             }
         }
         (KeyCode::Char('o'), _) => app.focus_selected(),
+        (KeyCode::Char('e'), _) => app.toggle_hover_selected(),
         (KeyCode::Char('h'), _) | (KeyCode::Left, _) => app.set_selected_group_expanded(false),
         (KeyCode::Char('l'), _) | (KeyCode::Right, _) => app.set_selected_group_expanded(true),
         (KeyCode::Char('G'), _) => app.select_last(),
@@ -554,6 +572,81 @@ mod tests {
         handle_key_press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
         assert!(!app.show_help);
         assert!(!app.pending_exit);
+    }
+
+    fn tile_app_with_one_agent() -> SidebarApp {
+        let mut app = test_app();
+        app.layout_mode = crate::command::sidebar::app::SidebarLayoutMode::Tiles;
+        app.agents = vec![crate::multiplexer::AgentPane {
+            session: "s".to_string(),
+            window_name: "w".to_string(),
+            pane_id: "%1".to_string(),
+            window_id: "@1".to_string(),
+            window_index: None,
+            path: std::path::PathBuf::from("/tmp/one"),
+            pane_title: None,
+            status: None,
+            status_ts: None,
+            activity_ts: None,
+            updated_ts: None,
+            window_cmd: None,
+            agent_command: None,
+            agent_kind: None,
+            prompt: None,
+            remote: None,
+        }];
+        app.rebuild_rows();
+        app.select_index(0);
+        app.list_area = ratatui::layout::Rect::new(0, 0, 23, 4);
+        app.tile_heights = vec![4];
+        app
+    }
+
+    fn moved(column: u16, row: u16) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn e_toggles_the_selected_tile() {
+        let mut app = tile_app_with_one_agent();
+
+        handle_key_press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        assert!(app.hover_expanded(0));
+        handle_key_press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        assert!(!app.hover_expanded(0));
+    }
+
+    #[test]
+    fn pointer_motion_redraws_only_when_a_tile_changes() {
+        let mut app = tile_app_with_one_agent();
+        let t = Instant::now();
+
+        // Resting starts the delay; nothing on screen changes yet.
+        assert!(!handle_mouse(&mut app, moved(4, 1), t));
+        assert!(!handle_mouse(&mut app, moved(5, 1), t));
+        assert!(app.advance_hover(t + Duration::from_millis(300)));
+        assert!(app.hover_expanded(0));
+        // Leaving through the last column closes it, which is a change.
+        assert!(handle_mouse(
+            &mut app,
+            moved(22, 1),
+            t + Duration::from_secs(1)
+        ));
+        assert!(!app.hover_expanded(0));
+    }
+
+    #[test]
+    fn the_wheel_still_redraws() {
+        let mut app = tile_app_with_one_agent();
+        let mut wheel = moved(4, 1);
+        wheel.kind = MouseEventKind::ScrollDown;
+
+        assert!(handle_mouse(&mut app, wheel, Instant::now()));
     }
 
     #[test]

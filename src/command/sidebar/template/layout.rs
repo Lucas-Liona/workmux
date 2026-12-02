@@ -62,7 +62,7 @@ pub fn render_expanded_line(
     let (right, right_width) = render_natural_segment(ctx, &right, &mut style);
 
     // Where {fill} stood, a space keeps the two sides apart once they wrap.
-    let fill_gap = (left_width > 0 && right_width > 0).then(|| StyledGrapheme {
+    let fill_gap = (left_width > 0 && right_width > 0).then_some(StyledGrapheme {
         symbol: " ",
         style: fill_style,
     });

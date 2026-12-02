@@ -19,7 +19,8 @@ use super::snapshot::group_label;
 use super::template::TokenId;
 use super::template::context::{RowContext, SidebarStatus};
 use super::template::layout::{
-    RenderOptions, is_blank_template_line, render_line, render_line_with_options,
+    RenderOptions, is_blank_template_line, render_expanded_line, render_line,
+    render_line_with_options,
 };
 use super::template::parser::Token;
 use super::template::row::{GroupStatusCount, HeaderContext};
@@ -542,6 +543,9 @@ fn help_entries(app: &SidebarApp) -> Vec<(&'static str, &'static str)> {
         ("enter", enter_label),
         ("o", "focus pane"),
     ];
+    if app.hover_key_listed() {
+        entries.push(("e", "expand tile"));
+    }
     if app.group_by.is_some() {
         entries.extend([
             ("h l", "fold unfold"),
@@ -1497,7 +1501,9 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 }
             };
             let agent = &app.agents[idx];
-            let collapsed = app.renders_collapsed(agent);
+            let expanded = app.hover_expanded(idx);
+            // A grown tile shows everything, even when it would fold.
+            let collapsed = app.renders_collapsed(agent) && !expanded;
             let ctx = RowContext::build(
                 app,
                 agent,
@@ -1568,39 +1574,49 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 }
                 visible_lines += 1;
 
-                let mut line_spans: Vec<Span> = vec![Span::styled("▌ ", stripe_bg_style)];
-
-                // Chrome: icon column (status icon on line 1, blank on lines 2+)
-                if line_idx == 0 {
-                    for (text, style) in &ctx.status_icon_spans {
-                        line_spans.push(Span::styled(text.clone(), *style));
-                    }
-                    line_spans.push(Span::raw(icon_pad.clone()));
+                // Body: template rendering. A grown tile wraps each line onto
+                // as many rows as its full text needs.
+                let bodies = if expanded {
+                    render_expanded_line(&ctx, template, body_width)
                 } else {
-                    line_spans.push(Span::raw("  "));
-                }
+                    vec![Line::from(render_line(&ctx, template, body_width))]
+                };
 
-                // Chrome: gap
-                line_spans.push(Span::raw(" "));
+                for (wrap_idx, body) in bodies.into_iter().enumerate() {
+                    let mut line_spans: Vec<Span> = vec![Span::styled("▌ ", stripe_bg_style)];
 
-                // Body: template rendering
-                let body_spans = render_line(&ctx, template, body_width);
-                line_spans.extend(body_spans);
+                    // Chrome: icon column (status icon on line 1, blank on lines 2+)
+                    if line_idx == 0 && wrap_idx == 0 {
+                        for (text, style) in &ctx.status_icon_spans {
+                            line_spans.push(Span::styled(text.clone(), *style));
+                        }
+                        line_spans.push(Span::raw(icon_pad.clone()));
+                    } else {
+                        line_spans.push(Span::raw("  "));
+                    }
 
-                // Right margin: 1 blank column so content doesn't touch the edge.
-                line_spans.push(Span::raw(" "));
+                    // Chrome: gap
+                    line_spans.push(Span::raw(" "));
 
-                // Post-pass: apply selection background where the template
-                // has not already supplied an explicit user `bg=`.
-                if ctx.is_selected {
-                    for span in &mut line_spans {
-                        if span.style.bg.is_none() {
-                            span.style = span.style.bg(app.palette.highlight_row_bg);
+                    let mut body_spans = body.spans;
+                    pad_spans_to_width(&mut body_spans, body_width, None);
+                    line_spans.extend(body_spans);
+
+                    // Right margin: 1 blank column so content doesn't touch the edge.
+                    line_spans.push(Span::raw(" "));
+
+                    // Post-pass: apply selection background where the template
+                    // has not already supplied an explicit user `bg=`.
+                    if ctx.is_selected {
+                        for span in &mut line_spans {
+                            if span.style.bg.is_none() {
+                                span.style = span.style.bg(app.palette.highlight_row_bg);
+                            }
                         }
                     }
-                }
 
-                lines.push(Line::from(line_spans));
+                    lines.push(Line::from(line_spans));
+                }
             }
 
             // If all lines were empty, render at least one blank line so the tile doesn't collapse
@@ -1619,13 +1635,26 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 lines.push(tile_divider(app, sep_width));
             }
 
+            // A grown tile never outgrows the sidebar; its margin marks the cut.
+            if lines.len() > area.height as usize {
+                lines.truncate(area.height as usize);
+                if let Some(margin) = lines.last_mut().and_then(|line| line.spans.last_mut()) {
+                    margin.content = "…".into();
+                }
+            }
+
             ListItem::new(lines)
         })
         .collect();
 
     let heights: Vec<_> = items.iter().map(ListItem::height).collect();
     app.tile_heights.clone_from(&heights);
-    let selected_row = app.viewport_selection().unwrap_or(0);
+    // A grown tile holds the viewport, so hovering the bottom tile scrolls it
+    // into view instead of pushing it off the end.
+    let selected_row = app
+        .hover_row()
+        .or_else(|| app.viewport_selection())
+        .unwrap_or(0);
     let full_height = area.height as usize;
     let full_view = tile_viewport(&heights, app.list_state.offset(), selected_row, full_height);
 
@@ -1695,7 +1724,19 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
 
     // Selection backgrounds belong to tile content, not separators or the footer.
     let list = List::new(items).scroll_padding(0);
-    render_list(f, app, list, list_area);
+    // The list draws from the viewport's offset. Hand it the selection only
+    // when the viewport holds it: a selection the grown tile scrolled away
+    // would scroll the list back. `select(None)` would also reset the offset,
+    // so the selection is swapped in place.
+    let selection = app.list_state.selected();
+    let keep = app.viewport_selection().is_some()
+        && viewport
+            .as_ref()
+            .zip(selection)
+            .is_none_or(|(view, row)| (view.start..view.end).contains(&row));
+    *app.list_state.selected_mut() = selection.filter(|_| keep);
+    f.render_stateful_widget(list, list_area, &mut app.list_state);
+    *app.list_state.selected_mut() = selection;
 
     if let Some(view) = viewport.filter(|view| view.more) {
         // Count agents, including the ones a collapsed toggle stands for,
@@ -1982,6 +2023,106 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    const LONG_TITLE: &str = "ChatGPT shared chat about theoretical time buckets";
+
+    /// His sidebar: 23 columns, three-line tiles, a pane title too long for them.
+    fn hover_tile_app() -> SidebarApp {
+        let mut app = tile_app();
+        app.agents.truncate(3);
+        for agent in &mut app.agents {
+            agent.pane_title = Some(LONG_TITLE.to_string());
+        }
+        app.rebuild_rows();
+        app.select_index(0);
+        app
+    }
+
+    fn row_of(lines: &[String], needle: &str) -> Option<usize> {
+        lines.iter().position(|line| line.contains(needle))
+    }
+
+    #[test]
+    fn an_expanded_tile_shows_its_whole_title_and_pushes_the_next_one_down() {
+        let mut app = hover_tile_app();
+        let before = rendered(&mut app, 23, 30);
+        assert!(before.iter().any(|line| line.contains('…')), "{before:#?}");
+        let next_before = row_of(&before, "rate-limit").unwrap();
+
+        app.toggle_hover_selected();
+        let after = rendered(&mut app, 23, 30);
+        let next_after = row_of(&after, "rate-limit").unwrap();
+        let tile: String = after[..next_after]
+            .iter()
+            .map(|line| line.trim_start_matches(['▌', ' ']).trim_end())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        assert!(tile.contains(LONG_TITLE), "{after:#?}");
+        assert!(!after[..next_after].iter().any(|line| line.contains('…')));
+        assert!(next_after > next_before, "{after:#?}");
+        // Every grown line keeps the status stripe and fits the pane.
+        let title_rows = (row_of(&after, "ChatGPT").unwrap()..next_after - 1).collect::<Vec<_>>();
+        assert!(title_rows.len() > 1);
+        assert!(title_rows.iter().all(|&y| after[y].starts_with('▌')));
+        // The tiles that are not hovered are unchanged.
+        assert_eq!(
+            after[next_after..next_after + 3],
+            before[next_before..next_before + 3]
+        );
+    }
+
+    #[test]
+    fn clicks_land_on_the_tile_drawn_under_them_after_it_grows() {
+        let mut app = hover_tile_app();
+        app.toggle_hover_selected();
+        let lines = rendered(&mut app, 23, 30);
+        let next = row_of(&lines, "rate-limit").unwrap() as u16;
+
+        assert_eq!(app.hit_test(3, next - 2), Some(0));
+        assert_eq!(app.hit_test(3, next), Some(1));
+    }
+
+    #[test]
+    fn a_hovered_tile_at_the_bottom_grows_into_view() {
+        let mut app = hover_tile_app();
+        // Three three-line tiles and their dividers fill 13 rows exactly.
+        let before = rendered(&mut app, 23, 13);
+        let last = row_of(&before, "rate-limit")
+            .map(|_| ())
+            .and(before.iter().rposition(|line| line.contains("ChatGPT")));
+        let y = last.unwrap() as u16;
+        let t = std::time::Instant::now();
+        app.pointer_moved(5, y, t);
+        assert!(app.advance_hover(t + std::time::Duration::from_secs(1)));
+
+        let after = rendered(&mut app, 23, 13);
+        let joined: String = after
+            .iter()
+            .map(|line| line.trim_start_matches(['▌', ' ']).trim_end())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains(LONG_TITLE), "{after:#?}");
+    }
+
+    #[test]
+    fn an_expansion_taller_than_the_sidebar_is_cut_to_fit() {
+        let mut app = hover_tile_app();
+        app.agents[0].pane_title = Some("word ".repeat(80));
+        app.toggle_hover_selected();
+
+        let lines = rendered(&mut app, 23, 8);
+        assert!(lines[0].contains("auth-refresh"), "{lines:#?}");
+        assert!(lines.iter().filter(|line| line.contains("word")).count() >= 5);
+    }
+
+    #[test]
+    fn help_lists_the_expand_key_where_tiles_can_grow() {
+        let mut app = hover_tile_app();
+        assert!(help_entries(&app).contains(&("e", "expand tile")));
+        app.layout_mode = SidebarLayoutMode::Compact;
+        assert!(!help_entries(&app).iter().any(|(key, _)| *key == "e"));
     }
 
     #[test]

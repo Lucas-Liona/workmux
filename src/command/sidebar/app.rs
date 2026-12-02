@@ -25,6 +25,7 @@ use crate::multiplexer::{AgentPane, Multiplexer};
 use crate::ui::theme::ThemePalette;
 
 use super::host::{FocusOutcome, SidebarHost};
+use super::hover::Hover;
 use super::preferences::GroupingOverride;
 use super::snapshot::{SidebarSnapshot, group_label};
 use super::template::parser::{ParseError, Token, TokenId, parse_line};
@@ -373,6 +374,8 @@ pub struct SidebarApp {
     /// Filter mode: show all agents or only those in the host multiplexer session.
     pub filter_mode: SidebarFilterMode,
     pub view_name: Option<String>,
+    /// Which tile is grown to show what it cut off.
+    hover: Hover,
 }
 
 fn detect_terminal_theme_mode() -> ThemeMode {
@@ -450,6 +453,7 @@ impl SidebarApp {
             current_width: None,
             view_name: None,
             filter_mode: SidebarFilterMode::default(),
+            hover: Hover::default(),
         }
     }
 
@@ -536,6 +540,11 @@ impl SidebarApp {
             current_width,
             view_name: None,
             filter_mode: SidebarFilterMode::default(),
+            hover: Hover::new(
+                config.sidebar.hover(),
+                config.sidebar.hover_delay(),
+                config.sidebar.hover_linger(),
+            ),
         })
     }
 
@@ -607,6 +616,8 @@ impl SidebarApp {
         self.expanded_groups = snapshot.expanded_groups.into_iter().collect();
         self.stale_pane_ids = snapshot.stale_pane_ids;
         self.agents = snapshot.agents;
+        self.hover
+            .retain(|pane| self.agents.iter().any(|agent| agent.pane_id == pane));
 
         if let Some(view) = window_view {
             self.agents
@@ -729,6 +740,11 @@ impl SidebarApp {
         self.dim_stale = cfg.sidebar.dim_stale();
         self.enter_action = cfg.sidebar.enter_action();
         self.configured_group_by = cfg.sidebar.group_by();
+        self.hover.configure(
+            cfg.sidebar.hover(),
+            cfg.sidebar.hover_delay(),
+            cfg.sidebar.hover_linger(),
+        );
     }
 
     /// Whether to offer the grouping hint on this frame.
@@ -1342,6 +1358,69 @@ impl SidebarApp {
         } else if visible_count > 0 && selected >= self.first_visible_agent_idx + visible_count {
             self.first_visible_agent_idx = selected + 1 - visible_count;
         }
+    }
+
+    /// Only tiles grow: a compact row or a top-bar chip has no room to.
+    fn hover_applies(&self) -> bool {
+        self.position == SidebarPosition::Left && self.layout_mode == SidebarLayoutMode::Tiles
+    }
+
+    /// Whether the expand key does anything here, for the key overlay.
+    pub fn hover_key_listed(&self) -> bool {
+        self.hover_applies() && self.hover.enabled()
+    }
+
+    /// Presentation row of the grown tile, if one is grown and shown.
+    pub fn hover_row(&self) -> Option<usize> {
+        let pane = self.hover.open_pane().filter(|_| self.hover_applies())?;
+        let idx = self.agents.iter().position(|agent| agent.pane_id == pane)?;
+        self.row_of_agent(idx)
+    }
+
+    /// Whether agent `idx` is drawn grown to show what it cut off.
+    pub fn hover_expanded(&self, idx: usize) -> bool {
+        self.hover_applies()
+            && self
+                .agents
+                .get(idx)
+                .is_some_and(|agent| self.hover.open_pane() == Some(agent.pane_id.as_str()))
+    }
+
+    /// Pointer motion at a pane cell. Returns whether a tile grew or shrank.
+    pub fn pointer_moved(&mut self, column: u16, row: u16, now: Instant) -> bool {
+        if !self.hover_applies() {
+            return false;
+        }
+        // The pointer leaves the sidebar unannounced, so the last column,
+        // which tiles leave blank, stands in for its edge.
+        let at_edge = column.saturating_add(1) >= self.list_area.right();
+        let pane = (!at_edge)
+            .then(|| self.hit_test(column, row))
+            .flatten()
+            .map(|idx| self.agents[idx].pane_id.clone());
+        self.hover.pointer_over(pane.as_deref(), now)
+    }
+
+    /// The expand key: grow or shrink the selected tile.
+    pub fn toggle_hover_selected(&mut self) {
+        if !self.hover_applies() {
+            return;
+        }
+        if let Some(idx) = self.selected_agent_idx() {
+            let pane = self.agents[idx].pane_id.clone();
+            self.hover.toggle(&pane);
+        }
+    }
+
+    /// When the hovered tile next grows or closes on its own.
+    pub fn hover_deadline(&self) -> Option<Instant> {
+        self.hover_applies()
+            .then(|| self.hover.deadline())
+            .flatten()
+    }
+
+    pub fn advance_hover(&mut self, now: Instant) -> bool {
+        self.hover.advance(now)
     }
 
     /// Height in rows of a tile-mode presentation row, separators included.
@@ -2147,6 +2226,114 @@ mod tests {
         });
         app.apply_snapshot(selection_snapshot(&["%host-agent"]));
         app
+    }
+
+    /// Two four-row tiles on a 23-column left sidebar, as last rendered.
+    fn hover_app() -> SidebarApp {
+        let mut app = selection_app();
+        app.layout_mode = SidebarLayoutMode::Tiles;
+        app.list_area = Rect::new(0, 0, 23, 8);
+        app.tile_heights = vec![4, 4];
+        app
+    }
+
+    fn expanded_panes(app: &SidebarApp) -> Vec<String> {
+        (0..app.agents.len())
+            .filter(|idx| app.hover_expanded(*idx))
+            .map(|idx| app.agents[idx].pane_id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn resting_on_a_tile_expands_it_after_the_delay() {
+        let t = Instant::now();
+        let mut app = hover_app();
+        let second = app.agents[app.agent_of_row(1).unwrap()].pane_id.clone();
+
+        assert!(!app.pointer_moved(5, 5, t));
+        assert!(expanded_panes(&app).is_empty());
+        assert_eq!(app.hover_deadline(), Some(t + Duration::from_millis(300)));
+
+        assert!(app.advance_hover(t + Duration::from_millis(300)));
+        assert_eq!(expanded_panes(&app), [second]);
+    }
+
+    #[test]
+    fn the_pointer_on_the_last_column_counts_as_leaving() {
+        let t = Instant::now();
+        let mut app = hover_app();
+        app.pointer_moved(5, 1, t);
+        app.advance_hover(t + Duration::from_millis(300));
+
+        assert!(app.pointer_moved(22, 1, t + Duration::from_secs(1)));
+        assert!(expanded_panes(&app).is_empty());
+        assert_eq!(app.hover_deadline(), None);
+    }
+
+    #[test]
+    fn the_pointer_below_the_tiles_closes_the_open_one() {
+        let t = Instant::now();
+        let mut app = hover_app();
+        app.pointer_moved(5, 1, t);
+        app.advance_hover(t + Duration::from_millis(300));
+
+        assert!(app.pointer_moved(5, 12, t + Duration::from_secs(1)));
+        assert!(expanded_panes(&app).is_empty());
+    }
+
+    #[test]
+    fn compact_rows_and_the_top_bar_do_not_expand() {
+        let t = Instant::now();
+        for (layout, position) in [
+            (SidebarLayoutMode::Compact, SidebarPosition::Left),
+            (SidebarLayoutMode::Tiles, SidebarPosition::Top),
+        ] {
+            let mut app = hover_app();
+            app.layout_mode = layout;
+            app.position = position;
+            app.horizontal_hitboxes = vec![HitBox {
+                idx: 0,
+                x_start: 0,
+                x_end: 20,
+            }];
+
+            assert!(!app.pointer_moved(5, 1, t));
+            assert_eq!(app.hover_deadline(), None);
+            app.toggle_hover_selected();
+            assert!(expanded_panes(&app).is_empty(), "{layout:?} {position:?}");
+        }
+    }
+
+    #[test]
+    fn the_expand_key_toggles_the_selected_tile() {
+        let mut app = hover_app();
+        let selected = app.selected_agent_idx().unwrap();
+
+        app.toggle_hover_selected();
+        assert_eq!(expanded_panes(&app), [app.agents[selected].pane_id.clone()]);
+        app.toggle_hover_selected();
+        assert!(expanded_panes(&app).is_empty());
+    }
+
+    #[test]
+    fn the_expanded_tile_follows_its_pane_and_goes_with_it() {
+        let mut app = hover_app();
+        app.toggle_hover_selected();
+        let open = expanded_panes(&app);
+
+        let mut reordered = selection_snapshot(&["%host-agent"]);
+        reordered.agents.reverse();
+        app.apply_snapshot(reordered);
+        assert_eq!(expanded_panes(&app), open);
+
+        let mut gone = selection_snapshot(&["%host-agent"]);
+        gone.agents.retain(|agent| agent.pane_id != open[0]);
+        app.apply_snapshot(gone);
+        assert!(expanded_panes(&app).is_empty());
+        let mut back = selection_snapshot(&["%host-agent"]);
+        back.agents.reverse();
+        app.apply_snapshot(back);
+        assert!(expanded_panes(&app).is_empty());
     }
 
     #[test]

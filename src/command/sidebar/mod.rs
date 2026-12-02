@@ -33,6 +33,7 @@ mod daemon_ctrl;
 #[cfg(target_os = "macos")]
 mod fsevent;
 mod host;
+mod hover;
 mod navigation;
 mod placed;
 mod preferences;

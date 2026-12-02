@@ -2150,7 +2150,14 @@ mod tests {
             sidebar_hint_version: None,
             sidebar_hint_since: None,
             sidebar_hint_dismissed: false,
-            sidebar_pins: vec!["main:wm-auth".to_string()],
+            sidebar_pins: vec![
+                "main:wm-auth".into(),
+                super::super::types::SidebarPin {
+                    key: "main:wm-api".to_string(),
+                    window_id: Some("@3".to_string()),
+                    boot_id: Some("1700000000:42".to_string()),
+                },
+            ],
         };
 
         store.save_settings(&settings).unwrap();
@@ -2225,6 +2232,25 @@ mod tests {
     }
 
     #[test]
+    fn pins_saved_by_name_alone_still_load_beside_bound_ones() {
+        let (store, _dir) = test_store();
+        fs::write(
+            store.settings_path(),
+            r#"{"sort_mode":"recency","hide_stale":false,"preview_size":null,"last_pane_id":null,"sidebar_pins":["main:old",{"key":"main:new","window_id":"@3","boot_id":"b"}]}"#,
+        )
+        .unwrap();
+
+        let loaded = store.load_settings().unwrap();
+        assert_eq!(
+            loaded.sidebar_pins[0],
+            super::super::types::SidebarPin::from("main:old")
+        );
+        assert_eq!(loaded.sidebar_pins[1].key, "main:new");
+        assert_eq!(loaded.sidebar_pins[1].window_id.as_deref(), Some("@3"));
+        assert_eq!(loaded.sidebar_pins[1].boot_id.as_deref(), Some("b"));
+    }
+
+    #[test]
     fn update_settings_from_many_threads_loses_nothing() {
         let (store, dir) = test_store();
         let base = store.base_path.clone();
@@ -2236,7 +2262,9 @@ mod tests {
                     for pin in 0..25 {
                         store
                             .update_settings(|settings| {
-                                settings.sidebar_pins.push(format!("t{thread}:{pin}"))
+                                settings
+                                    .sidebar_pins
+                                    .push(format!("t{thread}:{pin}").into())
                             })
                             .unwrap();
                     }

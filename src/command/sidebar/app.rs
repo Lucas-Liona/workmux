@@ -1531,14 +1531,11 @@ impl SidebarApp {
         if !self.pinning {
             return;
         }
-        let Some(key) = self
-            .selected_agent_idx()
-            .and_then(|i| self.agents.get(i))
-            .map(super::pins::pin_key)
-        else {
+        let Some(agent) = self.selected_agent_idx().and_then(|i| self.agents.get(i)) else {
             return;
         };
-        if let Err(error) = super::pins::toggle_saved(&key) {
+        let boot_id = self.mux.server_boot_id().ok().flatten();
+        if let Err(error) = super::pins::toggle_saved(agent, boot_id.as_deref()) {
             warn!(%error, "failed to persist sidebar pin");
         }
         super::daemon_ctrl::signal_daemon(&self.host);

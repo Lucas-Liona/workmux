@@ -315,7 +315,8 @@ pub(crate) struct SnapshotInputs {
     pub check_statuses: HashMap<PathBuf, CheckPathEntry>,
     pub sleeping_pane_ids: HashSet<String>,
     pub interrupted_pane_ids: HashSet<String>,
-    /// Pin keys (`session:window`) in pin order. Empty when pinning is off.
+    /// Pinned windows in pin order, as `pins::window_of` names them. Empty
+    /// when pinning is off.
     pub pins: Vec<String>,
 }
 

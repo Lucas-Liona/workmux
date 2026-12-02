@@ -391,15 +391,16 @@ headed with its count. `sort` does not reorder that section: it keeps the order
 you pinned in. In a list without `group_by`, the agents below it get a `LIVE`
 header so the two sections stay apart. Press `p` again to unpin.
 
-A pin names the agent's session and window (`session:window`), not its pane, so
-every pane of a pinned window is pinned, and the pin still applies after a
-multiplexer restart brings the window back under the same name. Pins are kept
-in `settings.json` and shared by every sidebar. A pin whose window is gone does
-nothing until a window of that name returns, and then it pins that window,
-whatever it now runs. Two windows sharing a name in one session share a pin.
-Renaming a pinned window unpins it and leaves the old name in `settings.json`,
-where it stays until that name comes back and is unpinned. The top bar keeps pinned agents first but
-draws no header.
+A pin belongs to a window, not a pane, so every pane of a pinned window is
+pinned. While the multiplexer server runs, the pin follows the window itself:
+renaming it keeps the pin, a second window with the same name is pinned or not
+on its own, and a pin whose window closes stays empty rather than passing to the
+next window of that name. A restart hands out new window ids, so a pin also
+keeps the window's `session:window` name: after a restart the first window with
+that name takes the pin, and from then on it is held by the new window. On a
+backend without a server id (anything but tmux) pins go by name alone. Pins are
+kept in `settings.json` and shared by every sidebar. The top bar keeps pinned
+agents first but draws no header.
 
 Set `pinning: false` in the global config to drop the section and the key;
 saved pins are kept for when it is turned back on.

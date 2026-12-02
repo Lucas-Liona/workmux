@@ -255,18 +255,90 @@ pub struct GlobalSettings {
     #[serde(default)]
     pub sidebar_hint_dismissed: bool,
 
-    /// Pinned sidebar agents as `session:window`, in the order they were pinned.
+    /// Pinned sidebar windows, in the order they were pinned.
     #[serde(default, deserialize_with = "lenient_list")]
-    pub sidebar_pins: Vec<String>,
+    pub sidebar_pins: Vec<SidebarPin>,
 }
 
-/// A list of strings, or empty when the stored value has another shape, so a
-/// hand-edited mistake in one list does not make the whole file unreadable.
-fn lenient_list<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error> {
+/// A list, or empty when the stored value has another shape, so a hand-edited
+/// mistake in one list does not make the whole file unreadable.
+fn lenient_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// One pinned window. While the multiplexer server that pinned it runs, the
+/// window id names it, so a rename keeps the pin and a second window of the
+/// same name does not share it. `key` (`session:window`) finds it again
+/// after a restart, when window ids start over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredPin")]
+pub struct SidebarPin {
+    pub key: String,
+    /// Window id (`@3`) in the server `boot_id` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    /// The multiplexer server the window id belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+}
+
+/// What settings.json may hold for a pin: a bare `session:window` (as first
+/// written) or the full form.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredPin {
+    Key(String),
+    Full {
+        key: String,
+        #[serde(default)]
+        window_id: Option<String>,
+        #[serde(default)]
+        boot_id: Option<String>,
+    },
+}
+
+impl From<StoredPin> for SidebarPin {
+    fn from(stored: StoredPin) -> Self {
+        match stored {
+            StoredPin::Key(key) => key.into(),
+            StoredPin::Full {
+                key,
+                window_id,
+                boot_id,
+            } => Self {
+                key,
+                window_id,
+                boot_id,
+            },
+        }
+    }
+}
+
+impl From<String> for SidebarPin {
+    fn from(key: String) -> Self {
+        Self {
+            key,
+            window_id: None,
+            boot_id: None,
+        }
+    }
+}
+
+impl From<&str> for SidebarPin {
+    fn from(key: &str) -> Self {
+        key.to_string().into()
+    }
+}
+
+impl PartialEq<&str> for SidebarPin {
+    fn eq(&self, key: &&str) -> bool {
+        self.key == *key
+    }
 }
 
 /// Tracks which pane last-done navigated to, so repeated presses cycle

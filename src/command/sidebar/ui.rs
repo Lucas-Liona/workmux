@@ -1860,6 +1860,23 @@ mod tests {
     }
 
     #[test]
+    fn a_click_under_a_pin_header_lands_on_the_agent_drawn_there() {
+        let mut app = tile_app();
+        app.pinned_pane_ids = std::collections::HashSet::from([app.agents[0].pane_id.clone()]);
+        app.rebuild_rows();
+        let lines = rendered(&mut app, 30, 24);
+        let pinned = lines
+            .iter()
+            .position(|line| line.contains("PINNED"))
+            .unwrap() as u16;
+        let live = lines.iter().position(|line| line.contains("LIVE")).unwrap() as u16;
+        assert_eq!(app.hit_test(2, pinned), None, "{lines:#?}");
+        assert_eq!(app.hit_test(2, live), None, "{lines:#?}");
+        assert_eq!(app.hit_test(2, pinned + 1), Some(0), "{lines:#?}");
+        assert_eq!(app.hit_test(2, live + 1), Some(1), "{lines:#?}");
+    }
+
+    #[test]
     fn help_lists_the_pin_key_only_while_pinning_is_on() {
         let mut app = SidebarApp::test_with_template_error(TemplateError {
             location: String::new(),

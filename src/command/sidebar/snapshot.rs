@@ -235,10 +235,10 @@ fn order_agents(
     // its order, then the rest as `sort` places them. Empty, it ranks all
     // agents the same and `sort` decides alone.
     let manual_rank = |agent: &AgentPane| {
-        let key = super::pins::pin_key(agent);
+        let window = super::pins::window_of(agent);
         manual_order
             .iter()
-            .position(|named| *named == key)
+            .position(|named| *named == window)
             .unwrap_or(usize::MAX)
     };
     let dormant = if sink_dormant_groups {
@@ -333,6 +333,7 @@ pub(crate) struct SnapshotInputs {
     /// when pinning is off.
     pub pins: Vec<String>,
     /// Manual order of the other agents (`session:window`). Empty: `sort` decides.
+    /// Manually ordered windows, as `pins::window_of` names them.
     pub manual_order: Vec<String>,
 }
 
@@ -837,7 +838,7 @@ mod tests {
                 let rank = |agent: &AgentPane| {
                     manual
                         .iter()
-                        .position(|key| *key == super::super::pins::pin_key(agent))
+                        .position(|key| *key == super::super::pins::window_of(agent))
                         .unwrap_or(usize::MAX)
                 };
                 let mut expected: Vec<AgentPane> = Vec::new();
@@ -861,6 +862,35 @@ mod tests {
                     "{group_by:?} {sort:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_manual_order_tells_two_windows_of_one_name_apart() {
+        let fixture = || {
+            let mut agents = vec![
+                grouped_agent("api", "alpha", 1, 5, NOW),
+                grouped_agent("api", "alpha", 2, 5, NOW),
+            ];
+            for agent in &mut agents {
+                agent.window_name = "zsh".to_string();
+                agent.window_id = agent.pane_id.replace('%', "@");
+            }
+            agents
+        };
+        for manual in [["@2", "@1"], ["@1", "@2"]] {
+            let snapshot = build_snapshot(SnapshotInputs {
+                agents: fixture(),
+                sort: SidebarSort::Window,
+                manual_order: manual.iter().map(|id| (*id).to_string()).collect(),
+                ..Default::default()
+            });
+            let windows: Vec<&str> = snapshot
+                .agents
+                .iter()
+                .map(|a| a.window_id.as_str())
+                .collect();
+            assert_eq!(windows, manual);
         }
     }
 

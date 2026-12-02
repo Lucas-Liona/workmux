@@ -2158,7 +2158,7 @@ mod tests {
                     boot_id: Some("1700000000:42".to_string()),
                 },
             ],
-            sidebar_order: vec!["main:wm-api".to_string()],
+            sidebar_order: vec!["main:wm-api".into()],
         };
 
         store.save_settings(&settings).unwrap();

@@ -21,6 +21,7 @@ use std::str::FromStr;
 use tracing::warn;
 
 use crate::multiplexer::{AgentPane, Multiplexer};
+use crate::state::SidebarPin;
 
 use crate::ui::theme::ThemePalette;
 
@@ -302,8 +303,8 @@ pub enum Release {
 /// The lists a move rewrites. `None` leaves that list as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MovePlan {
-    pub pins: Option<Vec<String>>,
-    pub order: Option<Vec<String>>,
+    pub pins: Option<Vec<SidebarPin>>,
+    pub order: Option<Vec<SidebarPin>>,
 }
 
 /// Label of the rule above the groups that hold nothing but stale agents.
@@ -1605,16 +1606,18 @@ impl SidebarApp {
     }
 
     /// What a move does to the pin list and the manual order, given the saved
-    /// ones (which may name windows that are not running). `None` when the
-    /// move changes nothing or crosses between groups.
+    /// ones (which may name windows that are not running) and the server the
+    /// window ids belong to. `None` when the move changes nothing or crosses
+    /// between groups.
     pub fn plan_move(
         &self,
         row_move: RowMove,
-        saved_pins: &[String],
-        saved_order: &[String],
+        saved_pins: &[SidebarPin],
+        saved_order: &[SidebarPin],
+        boot_id: Option<&str>,
     ) -> Option<MovePlan> {
-        use super::pins::pin_key;
-        use super::reorder::{dedup_keys, move_before, with_absent};
+        use super::pins::{record_of, resolve_each, window_of as identity};
+        use super::reorder::move_before;
 
         let RowMove {
             source,
@@ -1623,9 +1626,9 @@ impl SidebarApp {
         } = row_move;
         let source_agent = self.agents.get(source)?;
         let anchor_agent = self.agents.get(anchor)?;
-        let source_key = pin_key(source_agent);
-        let anchor_key = pin_key(anchor_agent);
-        if source_key == anchor_key {
+        let source_id = identity(source_agent);
+        let anchor_id = identity(anchor_agent);
+        if source_id == anchor_id {
             return None;
         }
         let is_pinned = |agent: &AgentPane| self.pinned_pane_ids.contains(&agent.pane_id);
@@ -1639,44 +1642,68 @@ impl SidebarApp {
             return None;
         }
 
-        // The section the row lands in, as drawn, plus the saved keys of
-        // windows that are not running.
-        let section = |pinned: bool, saved: &[String]| {
-            let shown = dedup_keys(
-                self.agents
-                    .iter()
-                    .filter(|agent| is_pinned(agent) == pinned)
-                    .map(pin_key),
-            );
-            with_absent(shown, saved)
+        // A section as drawn, one entry per window, then the saved records of
+        // windows that are not running, so one that comes back keeps a place.
+        let section = |pinned: bool, saved: &[SidebarPin]| {
+            let mut entries: Vec<(String, SidebarPin)> = Vec::new();
+            for agent in self
+                .agents
+                .iter()
+                .filter(|agent| is_pinned(agent) == pinned)
+            {
+                let id = identity(agent);
+                if !entries.iter().any(|(known, _)| *known == id) {
+                    entries.push((id, record_of(agent, boot_id)));
+                }
+            }
+            let mut saved = saved.to_vec();
+            let (running, _) = resolve_each(&mut saved, &self.agents, boot_id);
+            for (record, running) in saved.into_iter().zip(running) {
+                // A hand-edited file can name a window twice: keep it once.
+                if running.is_none() && !entries.iter().any(|(_, known)| *known == record) {
+                    entries.push((format!("absent {}", entries.len()), record));
+                }
+            }
+            entries
         };
-        let mut moved = section(into_pins, if into_pins { saved_pins } else { saved_order });
+        let mut entries = section(into_pins, if into_pins { saved_pins } else { saved_order });
+        let mut moved: Vec<String> = entries.iter().map(|(id, _)| id.clone()).collect();
         // "After the anchor" is "before whatever follows it once the source
         // has left", or last.
         let before = if after {
-            let others: Vec<&String> = moved.iter().filter(|key| **key != source_key).collect();
-            let at = others.iter().position(|key| **key == anchor_key)?;
-            others.get(at + 1).map(|key| (*key).clone())
+            let others: Vec<&String> = moved.iter().filter(|id| **id != source_id).collect();
+            let at = others.iter().position(|id| **id == anchor_id)?;
+            others.get(at + 1).map(|id| (*id).clone())
         } else {
-            Some(anchor_key)
+            Some(anchor_id)
         };
-        let changed = move_before(&mut moved, &source_key, before.as_deref());
+        let changed = move_before(&mut moved, &source_id, before.as_deref());
+        entries.push((source_id.clone(), record_of(source_agent, boot_id)));
+        let records = |ids: &[String]| -> Vec<SidebarPin> {
+            ids.iter()
+                .filter_map(|id| entries.iter().find(|(known, _)| known == id))
+                .map(|(_, record)| record.clone())
+                .collect()
+        };
 
         let mut plan = MovePlan::default();
         if into_pins {
             if !changed {
                 return None;
             }
-            plan.pins = Some(moved);
+            plan.pins = Some(records(&moved));
         } else {
             if is_pinned(source_agent) {
-                let mut pins = section(true, saved_pins);
-                pins.retain(|key| *key != source_key);
+                let pins: Vec<SidebarPin> = section(true, saved_pins)
+                    .into_iter()
+                    .filter(|(id, _)| *id != source_id)
+                    .map(|(_, record)| record)
+                    .collect();
                 plan.pins = Some(pins);
             } else if !changed {
                 return None;
             }
-            plan.order = Some(moved);
+            plan.order = Some(records(&moved));
         }
         Some(plan)
     }
@@ -1772,12 +1799,11 @@ impl SidebarApp {
         }
         let saved = crate::state::StateStore::new().and_then(|store| store.load_settings());
         let (saved_pins, saved_order) = saved
-            .map(|settings| {
-                let pins = settings.sidebar_pins.into_iter().map(|pin| pin.key);
-                (pins.collect::<Vec<_>>(), settings.sidebar_order)
-            })
+            .map(|settings| (settings.sidebar_pins, settings.sidebar_order))
             .unwrap_or_default();
-        let Some(plan) = self.plan_move(row_move, &saved_pins, &saved_order) else {
+        let boot_id = self.mux.server_boot_id().ok().flatten();
+        let Some(plan) = self.plan_move(row_move, &saved_pins, &saved_order, boot_id.as_deref())
+        else {
             return;
         };
         if let Err(error) = super::reorder::save(plan.pins, plan.order) {
@@ -2705,13 +2731,15 @@ mod grouping_tests {
             .map(|(pane, project, session)| {
                 let mut a = agent(pane, project, session);
                 a.window_name = pane.trim_start_matches('%').to_string();
+                a.window_id = format!("@{}", a.window_name);
                 a
             })
             .collect()
     }
 
-    fn strings(list: &[&str]) -> Vec<String> {
-        list.iter().map(|key| (*key).to_string()).collect()
+    /// Window records by name alone, as a backend without a server id saves them.
+    fn named(list: &[&str]) -> Vec<SidebarPin> {
+        list.iter().map(|key| SidebarPin::from(*key)).collect()
     }
 
     fn select(app: &mut SidebarApp, agent_idx: usize) {
@@ -2762,13 +2790,14 @@ mod grouping_tests {
                 after: true,
             },
             &[],
-            &strings(&["s:gone", "s:3"]),
+            &named(&["s:gone", "s:3"]),
+            None,
         );
         assert_eq!(
             plan,
             Some(MovePlan {
                 pins: None,
-                order: Some(strings(&["s:2", "s:1", "s:3", "s:gone"])),
+                order: Some(named(&["s:2", "s:1", "s:3", "s:gone"])),
             })
         );
     }
@@ -2784,13 +2813,14 @@ mod grouping_tests {
                 anchor: 0,
                 after: false,
             },
-            &strings(&["s:1", "s:2", "s:gone"]),
+            &named(&["s:1", "s:2", "s:gone"]),
             &[],
+            None,
         );
         assert_eq!(
             plan,
             Some(MovePlan {
-                pins: Some(strings(&["s:2", "s:1", "s:gone"])),
+                pins: Some(named(&["s:2", "s:1", "s:gone"])),
                 order: None,
             })
         );
@@ -2809,11 +2839,12 @@ mod grouping_tests {
                     anchor: 0,
                     after: false
                 },
-                &strings(&["s:1"]),
+                &named(&["s:1"]),
                 &[],
+                None
             ),
             Some(MovePlan {
-                pins: Some(strings(&["s:3", "s:1"])),
+                pins: Some(named(&["s:3", "s:1"])),
                 order: None,
             })
         );
@@ -2825,12 +2856,13 @@ mod grouping_tests {
                     anchor: 2,
                     after: true
                 },
-                &strings(&["s:1"]),
+                &named(&["s:1"]),
                 &[],
+                None
             ),
             Some(MovePlan {
                 pins: Some(Vec::new()),
-                order: Some(strings(&["s:2", "s:3", "s:1"])),
+                order: Some(named(&["s:2", "s:3", "s:1"])),
             })
         );
     }
@@ -2852,7 +2884,8 @@ mod grouping_tests {
                     after: false
                 },
                 &[],
-                &[]
+                &[],
+                None
             ),
             None
         );
@@ -2864,9 +2897,62 @@ mod grouping_tests {
                     after: false
                 },
                 &[],
-                &[]
+                &[],
+                None
             ),
             None
+        );
+    }
+
+    fn held(key: &str, window: &str) -> SidebarPin {
+        SidebarPin {
+            key: key.to_string(),
+            window_id: Some(window.to_string()),
+            boot_id: Some("boot".to_string()),
+        }
+    }
+
+    #[test]
+    fn two_windows_of_one_name_can_pass_each_other() {
+        let mut app = app();
+        let mut agents = keyed(&[("%1", "api", "s"), ("%2", "api", "s"), ("%3", "api", "s")]);
+        for agent in &mut agents {
+            agent.window_name = "zsh".to_string();
+        }
+        app.apply_snapshot(snapshot(None, agents));
+        select(&mut app, 0);
+        let row_move = app.key_move(1).unwrap();
+        assert_eq!(
+            app.plan_move(row_move, &[], &[], Some("boot")),
+            Some(MovePlan {
+                pins: None,
+                order: Some(vec![
+                    held("s:zsh", "@2"),
+                    held("s:zsh", "@1"),
+                    held("s:zsh", "@3")
+                ]),
+            })
+        );
+    }
+
+    #[test]
+    fn a_window_named_twice_in_the_saved_order_is_saved_once() {
+        let mut app = app();
+        let agents = keyed(&[("%1", "api", "s"), ("%2", "api", "s"), ("%3", "api", "s")]);
+        app.apply_snapshot(snapshot(None, agents));
+        let plan = app.plan_move(
+            RowMove {
+                source: 0,
+                anchor: 1,
+                after: true,
+            },
+            &[],
+            &named(&["s:gone", "s:gone", "s:2", "s:2"]),
+            None,
+        );
+        assert_eq!(
+            plan.unwrap().order,
+            Some(named(&["s:2", "s:1", "s:3", "s:gone"]))
         );
     }
 

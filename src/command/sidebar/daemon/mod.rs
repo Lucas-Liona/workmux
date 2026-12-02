@@ -373,7 +373,7 @@ pub fn run() -> Result<()> {
                         Vec::new()
                     },
                     manual_order: if reorder {
-                        super::reorder::saved()
+                        super::reorder::live(agents, tmux_state.server_boot_id.as_deref())
                     } else {
                         Vec::new()
                     },

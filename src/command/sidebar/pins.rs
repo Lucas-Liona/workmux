@@ -13,7 +13,7 @@ use anyhow::Result;
 use tracing::warn;
 
 use crate::multiplexer::AgentPane;
-use crate::state::SidebarPin;
+use crate::state::{GlobalSettings, SidebarPin};
 
 /// Header of the pinned group.
 pub const PINNED_LABEL: &str = "PINNED";
@@ -48,6 +48,17 @@ fn bound<'a>(pin: &'a SidebarPin, boot_id: Option<&str>) -> Option<&'a str> {
     }
 }
 
+/// The record that names `agent`'s window: its id and server where both are
+/// known, and its name always.
+pub fn record_of(agent: &AgentPane, boot_id: Option<&str>) -> SidebarPin {
+    let bind = !agent.window_id.is_empty() && boot_id.is_some();
+    SidebarPin {
+        key: pin_key(agent),
+        window_id: bind.then(|| agent.window_id.clone()),
+        boot_id: boot_id.filter(|_| bind).map(str::to_string),
+    }
+}
+
 /// Pin `agent`'s window at the end of `pins`, or unpin it. Returns whether it
 /// is pinned now.
 pub fn toggle(pins: &mut Vec<SidebarPin>, agent: &AgentPane, boot_id: Option<&str>) -> bool {
@@ -63,12 +74,7 @@ pub fn toggle(pins: &mut Vec<SidebarPin>, agent: &AgentPane, boot_id: Option<&st
     if pins.len() != before {
         return false;
     }
-    let boot_id = boot_id.filter(|_| window.is_some());
-    pins.push(SidebarPin {
-        key,
-        window_id: window.filter(|_| boot_id.is_some()),
-        boot_id: boot_id.map(str::to_string),
-    });
+    pins.push(record_of(agent, boot_id));
     true
 }
 
@@ -81,6 +87,17 @@ pub fn resolve(
     agents: &[AgentPane],
     boot_id: Option<&str>,
 ) -> (Vec<String>, bool) {
+    let (found, changed) = resolve_each(pins, agents, boot_id);
+    (found.into_iter().flatten().collect(), changed)
+}
+
+/// `resolve`, one answer per record: the window it names, or `None` when that
+/// window is not running.
+pub fn resolve_each(
+    pins: &mut [SidebarPin],
+    agents: &[AgentPane],
+    boot_id: Option<&str>,
+) -> (Vec<Option<String>>, bool) {
     let mut changed = false;
     let mut found: Vec<Option<String>> = vec![None; pins.len()];
     // Pins bound in this server go first, so a name match cannot take a
@@ -123,7 +140,7 @@ pub fn resolve(
         }
         found[index] = Some(window_of(agent));
     }
-    (found.into_iter().flatten().collect(), changed)
+    (found, changed)
 }
 
 /// Move the agents of pinned windows to the front, in pin order, and leave the
@@ -148,29 +165,31 @@ pub fn pin_to_top(agents: &mut [AgentPane], windows: &[String]) -> HashSet<Strin
         .collect()
 }
 
-/// The pins settings.json keeps.
-pub fn saved() -> Vec<SidebarPin> {
-    crate::state::StateStore::new()
-        .and_then(|store| store.load_settings())
-        .map(|settings| settings.sidebar_pins)
-        .unwrap_or_default()
+/// The pinned windows among `agents`, for the daemon's tick.
+pub fn live(agents: &[AgentPane], boot_id: Option<&str>) -> Vec<String> {
+    live_list(agents, boot_id, |settings| &mut settings.sidebar_pins)
 }
 
-/// The pinned windows among `agents`, for the daemon's tick. When a pin finds
-/// its window by name or follows a rename, the result is written back, under
-/// the settings lock and on the file as it is then.
-pub fn live(agents: &[AgentPane], boot_id: Option<&str>) -> Vec<String> {
-    let mut pins = saved();
-    let (windows, changed) = resolve(&mut pins, agents, boot_id);
+/// The windows a saved list (pins, or the manual order) names among `agents`.
+/// When a record finds its window by name or follows a rename, the result is
+/// written back, under the settings lock and on the file as it is then.
+pub fn live_list(
+    agents: &[AgentPane],
+    boot_id: Option<&str>,
+    list: fn(&mut GlobalSettings) -> &mut Vec<SidebarPin>,
+) -> Vec<String> {
+    let Ok(store) = crate::state::StateStore::new() else {
+        return Vec::new();
+    };
+    let mut settings = store.load_settings().unwrap_or_default();
+    let (windows, changed) = resolve(list(&mut settings), agents, boot_id);
     if !changed {
         return windows;
     }
-    crate::state::StateStore::new()
-        .and_then(|store| {
-            store.update_settings(|settings| resolve(&mut settings.sidebar_pins, agents, boot_id).0)
-        })
+    store
+        .update_settings(|settings| resolve(list(settings), agents, boot_id).0)
         .unwrap_or_else(|error| {
-            warn!(%error, "failed to record where sidebar pins resolved");
+            warn!(%error, "failed to record where saved sidebar windows resolved");
             windows
         })
 }

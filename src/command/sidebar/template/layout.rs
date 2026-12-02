@@ -1,7 +1,7 @@
 //! Layout solver: turns a parsed token line and a template row into styled spans.
 
 use ratatui::style::Style;
-use ratatui::text::Span;
+use ratatui::text::{Line, Span, StyledGrapheme};
 
 use super::parser::{Token, TokenId};
 use super::row::TemplateRow;
@@ -45,6 +45,63 @@ pub fn render_line(
     render_line_with_options(ctx, tokens, width, &RenderOptions::default())
 }
 
+/// Render an expanded tile template at full detail, wrapping if it overflows.
+pub fn render_expanded_line(
+    ctx: &(impl TemplateRow + ?Sized),
+    tokens: &[Token],
+    width: usize,
+) -> Vec<Line<'static>> {
+    if width == 0 {
+        return vec![Line::default()];
+    }
+
+    let (left, right) = layout_segments(ctx, tokens, &RenderOptions::default());
+    let mut style = Style::default();
+    let (mut left, left_width) = render_natural_segment(ctx, &left, &mut style);
+    let fill_style = style;
+    let (right, right_width) = render_natural_segment(ctx, &right, &mut style);
+
+    // Where {fill} stood, a space keeps the two sides apart once they wrap.
+    let fill_gap = (left_width > 0 && right_width > 0).then(|| StyledGrapheme {
+        symbol: " ",
+        style: fill_style,
+    });
+    let has_gap = fill_gap.is_some();
+    let graphemes: Vec<_> = left
+        .iter()
+        .flat_map(|span| span.styled_graphemes(Style::default()))
+        .chain(fill_gap)
+        .chain(
+            right
+                .iter()
+                .flat_map(|span| span.styled_graphemes(Style::default())),
+        )
+        .collect();
+
+    let cell_width = graphemes.iter().map(grapheme_width).sum::<usize>() - usize::from(has_gap);
+    if cell_width > width {
+        return wrap_graphemes(&graphemes, width);
+    }
+
+    let natural_width = left_width + right_width;
+    // Preserve the ordinary fill alignment when its width estimate fits.
+    let occupied = if natural_width <= width {
+        natural_width.max(cell_width)
+    } else {
+        cell_width
+    };
+    if occupied < width {
+        left.push(styled_span(
+            " ".repeat(width - occupied),
+            Style::default(),
+            fill_style,
+            ctx,
+        ));
+    }
+    left.extend(right);
+    vec![Line::from(left)]
+}
+
 pub fn render_line_with_options(
     ctx: &(impl TemplateRow + ?Sized),
     tokens: &[Token],
@@ -55,23 +112,7 @@ pub fn render_line_with_options(
         return Vec::new();
     }
 
-    let fill_pos = tokens.iter().position(|t| matches!(t, Token::Fill));
-    let (left_tokens, right_tokens) = match fill_pos {
-        Some(pos) => (&tokens[..pos], &tokens[pos + 1..]),
-        None => (tokens, &[][..]),
-    };
-
-    // Compute natural widths for all tokens
-    let left_info: Vec<TokenInfo> = left_tokens
-        .iter()
-        .map(|t| TokenInfo::new(t, ctx, options))
-        .collect();
-    let right_info: Vec<TokenInfo> = right_tokens
-        .iter()
-        .map(|t| TokenInfo::new(t, ctx, options))
-        .collect();
-    let left_info = collapse_empty_fields(left_info);
-    let right_info = collapse_empty_fields(right_info);
+    let (left_info, right_info) = layout_segments(ctx, tokens, options);
 
     let right_width: usize = right_info.iter().map(|i| i.natural_width).sum();
     let left_fixed_width: usize = left_info
@@ -127,6 +168,26 @@ pub fn render_line_with_options(
     }
 
     render_with_layout(ctx, &left_info, &right_info, width, available)
+}
+
+fn layout_segments(
+    ctx: &(impl TemplateRow + ?Sized),
+    tokens: &[Token],
+    options: &RenderOptions,
+) -> (Vec<TokenInfo>, Vec<TokenInfo>) {
+    let (left, right) = match tokens.iter().position(|token| matches!(token, Token::Fill)) {
+        Some(pos) => (&tokens[..pos], &tokens[pos + 1..]),
+        None => (tokens, &[][..]),
+    };
+    let prepare = |segment: &[Token]| {
+        collapse_empty_fields(
+            segment
+                .iter()
+                .map(|token| TokenInfo::new(token, ctx, options))
+                .collect(),
+        )
+    };
+    (prepare(left), prepare(right))
 }
 
 /// Check whether a configured tile line is intentionally blank.
@@ -282,6 +343,91 @@ fn render_common_token(
             false
         }
         Token::Field(_) => true,
+    }
+}
+
+fn render_natural_segment(
+    ctx: &(impl TemplateRow + ?Sized),
+    segment: &[TokenInfo],
+    style: &mut Style,
+) -> (Vec<Span<'static>>, usize) {
+    let mut spans = Vec::new();
+    let mut width = 0;
+    for info in segment {
+        if render_common_token(info, ctx, style, &mut spans, &mut width)
+            && let Token::Field(id) = info.token
+        {
+            width += render_field(
+                &mut spans,
+                ctx,
+                id,
+                info.natural_width,
+                info.natural_width,
+                *style,
+            );
+        }
+    }
+    (spans, width)
+}
+
+fn grapheme_width(grapheme: &StyledGrapheme<'_>) -> usize {
+    unicode_width::UnicodeWidthStr::width(grapheme.symbol)
+}
+
+fn wrap_graphemes(graphemes: &[StyledGrapheme<'_>], width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut line = Line::default();
+    let mut used = 0;
+    let mut separator = &[][..];
+
+    for run in graphemes.chunk_by(|a, b| a.is_whitespace() == b.is_whitespace()) {
+        if run[0].is_whitespace() {
+            separator = run;
+            continue;
+        }
+
+        // Keep the separator only when the word fits on the current line.
+        let separator_width = separator.iter().map(grapheme_width).sum::<usize>();
+        let word_width = run.iter().map(grapheme_width).sum::<usize>();
+        if used + separator_width + word_width <= width {
+            for grapheme in separator {
+                append_grapheme(&mut line, grapheme);
+            }
+            used += separator_width;
+        } else if used > 0 {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        separator = &[];
+
+        for grapheme in run {
+            let cells = grapheme_width(grapheme);
+            if used > 0 && used + cells > width {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            append_grapheme(&mut line, grapheme);
+            used += cells;
+        }
+    }
+
+    if !line.spans.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn append_grapheme(line: &mut Line<'static>, grapheme: &StyledGrapheme<'_>) {
+    if grapheme.symbol.is_empty() {
+        return;
+    }
+    if let Some(span) = line.spans.last_mut()
+        && span.style == grapheme.style
+    {
+        span.content.to_mut().push_str(grapheme.symbol);
+    } else {
+        line.spans
+            .push(Span::styled(grapheme.symbol.to_string(), grapheme.style));
     }
 }
 
@@ -589,6 +735,137 @@ mod tests {
         // Elapsed should be dropped, primary truncated
         assert!(!text.contains("5:23"));
         assert!(text.contains('…'));
+    }
+
+    fn expanded_text(lines: &[Line<'_>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn expanded_line_keeps_fitting_fill_alignment_and_style() {
+        let agent = test_agent("wide");
+        let ctx = make_context(&agent);
+        let template = tokens("{primary} {pane_suffix} #[bg=blue]{fill} #[default]{elapsed}");
+
+        assert_eq!(
+            render_expanded_line(&ctx, &template, 30),
+            vec![Line::from(render_line(&ctx, &template, 30))],
+        );
+    }
+
+    #[test]
+    fn expanded_line_wraps_full_names_and_keeps_fields_after_fill() {
+        let agent = test_agent("narrow");
+        let ctx = make_context(&agent);
+        let template = tokens("{primary}{fill}{elapsed}");
+
+        let lines = render_expanded_line(&ctx, &template, 7);
+
+        assert_eq!(expanded_text(&lines), ["feature", "-auth", "5:23"]);
+    }
+
+    #[test]
+    fn expanded_line_keeps_a_space_where_fill_was_when_wrapping() {
+        let agent = test_agent("glued");
+        let ctx = make_context(&agent);
+        let template = tokens("{primary}{fill}{elapsed}");
+
+        let lines = render_expanded_line(&ctx, &template, 9);
+
+        assert_eq!(expanded_text(&lines), ["feature-a", "uth 5:23"]);
+    }
+
+    #[test]
+    fn expanded_line_fits_multiple_left_fields_and_the_right_field() {
+        let agent = test_agent("several");
+        let ctx = make_context(&agent);
+        let template = tokens("{primary} {secondary}{fill}{elapsed}");
+
+        let lines = render_expanded_line(&ctx, &template, 28);
+
+        assert_eq!(expanded_text(&lines), ["feature-auth myproject  5:23"]);
+    }
+
+    #[test]
+    fn expanded_line_keeps_full_git_and_pr_spans() {
+        let agent = test_agent("checks");
+        let status = GitStatus {
+            lines_added: 1278,
+            lines_removed: 400,
+            uncommitted_added: 55,
+            uncommitted_removed: 999,
+            is_dirty: true,
+            ..Default::default()
+        };
+        let pr = test_pr();
+        let checks = test_checks();
+        let mut ctx = make_pr_context(&agent, &pr, &checks);
+        ctx.git_status = Some(&status);
+        let template = tokens("{git_stats}{fill}{pr_number} {pr_checks}");
+
+        let lines = render_expanded_line(&ctx, &template, 7);
+        let spans: Vec<_> = lines.iter().flat_map(|line| &line.spans).collect();
+
+        for (text, color) in [
+            ("+1278", ctx.palette.success),
+            ("-400", ctx.palette.danger),
+            ("+55", ctx.palette.success),
+            ("-999", ctx.palette.danger),
+            ("#123", ctx.intrinsic_style(TokenId::PrNumber).fg.unwrap()),
+            ("2/3", ctx.palette.danger),
+        ] {
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| span.content.contains(text) && span.style.fg == Some(color)),
+                "missing {text} in {lines:?}",
+            );
+        }
+        assert!(lines.iter().all(|line| line.width() <= 7));
+    }
+
+    #[test]
+    fn expanded_line_wraps_at_words_across_style_changes() {
+        use ratatui::style::Color;
+        let agent = test_agent("prompt");
+        let ctx = make_context(&agent);
+        let template = tokens("#[fg=red]One  two #[fg=cyan]three four");
+
+        let lines = render_expanded_line(&ctx, &template, 8);
+
+        assert_eq!(expanded_text(&lines), ["One  two", "three", "four"]);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .all(|span| span.style.fg == Some(Color::Red))
+        );
+        assert!(
+            lines[1..]
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg == Some(Color::Cyan))
+        );
+    }
+
+    #[test]
+    fn expanded_line_wraps_long_words_by_grapheme_width() {
+        let agent = test_agent("unicode");
+        let ctx = make_context(&agent);
+        let template = tokens("a👩‍💻b界e\u{301}!?");
+
+        let lines = render_expanded_line(&ctx, &template, 4);
+
+        assert_eq!(expanded_text(&lines), ["a👩‍💻b", "界e\u{301}!", "?"]);
+        assert!(lines.iter().all(|line| line.width() <= 4));
     }
 
     #[test]

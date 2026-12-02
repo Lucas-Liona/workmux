@@ -496,7 +496,9 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
     let inner = render_template_error(f, app, inner);
 
     // A named view footer already includes the session filter.
-    let footer = if let Some(options) = app.active_notice() {
+    let footer = if let Some(options) = drag_notice(app) {
+        Some(notice_line(app, options, inner.width as usize))
+    } else if let Some(options) = app.active_notice() {
         Some(notice_line(app, options, inner.width as usize))
     } else if app.view_name.is_none() && app.filter_mode == SidebarFilterMode::Session {
         Some(filter_footer_line(app))
@@ -581,6 +583,33 @@ fn footer_line(app: &SidebarApp, text: String) -> Line<'static> {
     ))
     .alignment(Alignment::Center)
     .style(Style::default().bg(group_band_bg(&app.palette)))
+}
+
+/// What releasing a dragged row would do, longest wording first. A press that
+/// has not left its row may still be a click, so it says nothing yet.
+fn drag_notice(app: &SidebarApp) -> Option<&'static [&'static str]> {
+    let drag = app.drag.filter(|drag| drag.dragging)?;
+    let Some(target) = drag.target else {
+        return Some(&["no drop here · esc: put back", "esc: put back"]);
+    };
+    let pinned = |idx: usize| {
+        app.agents
+            .get(idx)
+            .is_some_and(|agent| app.pinned_pane_ids.contains(&agent.pane_id))
+    };
+    Some(if pinned(target.anchor) && !pinned(target.source) {
+        &[
+            "drop: pin here · esc: put back",
+            "drop: pin here",
+            "pin here",
+        ]
+    } else {
+        &[
+            "drop: move here · esc: put back",
+            "drop: move here",
+            "move here",
+        ]
+    })
 }
 
 /// The longest wording of a notice that fits the footer.
@@ -2697,6 +2726,56 @@ mod tests {
             .retain(|agent| agent.path.starts_with("/demo/api"));
         app.rebuild_rows();
         assert!(!app.show_hint());
+    }
+
+    #[test]
+    fn a_drag_says_on_the_footer_what_a_drop_would_do() {
+        use super::super::app::{RowDrag, RowMove};
+        let mut app = tile_app();
+        app.notice = Some(super::super::app::Notice {
+            options: &["a notice"],
+            until: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        });
+        let first = app.agents[0].pane_id.clone();
+        app.pinned_pane_ids = std::collections::HashSet::from([first]);
+        app.rebuild_rows();
+        let source_row = app.row_of_agent(1).unwrap();
+        let drag = |target| {
+            Some(RowDrag {
+                source_row,
+                dragging: true,
+                target,
+            })
+        };
+
+        app.drag = drag(Some(RowMove {
+            source: 1,
+            anchor: 0,
+            after: true,
+        }));
+        let footer = rendered(&mut app, 30, 12).last().unwrap().clone();
+        assert!(footer.contains("pin here"), "footer was {footer:?}");
+
+        app.drag = drag(Some(RowMove {
+            source: 1,
+            anchor: 2,
+            after: true,
+        }));
+        let footer = rendered(&mut app, 30, 12).last().unwrap().clone();
+        assert!(footer.contains("move here"), "footer was {footer:?}");
+
+        app.drag = drag(None);
+        let footer = rendered(&mut app, 30, 12).last().unwrap().clone();
+        assert!(footer.contains("put back"), "footer was {footer:?}");
+
+        // A press that has not left its row is a click so far: no footer.
+        app.drag = Some(RowDrag {
+            source_row,
+            dragging: false,
+            target: None,
+        });
+        let footer = rendered(&mut app, 30, 12).last().unwrap().clone();
+        assert!(footer.contains("a notice"), "footer was {footer:?}");
     }
 
     #[test]

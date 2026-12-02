@@ -319,6 +319,15 @@ the list. tmux requires `set -g mouse on` in your `~/.tmux.conf`; Zellij and Rex
 need no additional mouse configuration. On Rex, jumping to another window needs
 Remote Control.
 
+Drag an agent tile to move it. Dragging down drops it after the tile under the
+pointer, dragging up before it; dropping onto a section header drops it at that
+edge of the section, so dragging a tile up onto the header below the pinned
+group pins it. The footer says what a release would do, and `Esc` puts the tile
+back. A drag makes the same move as `J`/`K` (see [Moving rows](#moving-rows))
+and stays inside a project or session group. With `reorder` on, a click acts
+when the button comes up rather than when it goes down, since the press may be
+the start of a drag.
+
 ## Keybindings
 
 These keys belong to the sidebar pane, so they work while it has focus. Move to

@@ -331,9 +331,26 @@ fn process_event(
                         app.toggle_group(&group);
                     } else if let Some(idx) = app.hit_test(mouse.column, mouse.row) {
                         app.select_index(idx);
-                        app.focus_selected();
+                        match app.row_of_agent(idx).filter(|_| app.reorder) {
+                            // The press may start a drag, so focusing waits
+                            // for the release.
+                            Some(row) => app.mouse_press(row),
+                            None => app.focus_selected(),
+                        }
                     }
                 }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let row = app.hit_test_row(mouse.column, mouse.row);
+                    app.mouse_drag(row);
+                }
+                MouseEventKind::Up(MouseButton::Left) => match app.mouse_release() {
+                    super::app::Release::Click(idx) => {
+                        app.select_index(idx);
+                        app.focus_selected();
+                    }
+                    super::app::Release::Drop(row_move) => app.move_row(row_move),
+                    super::app::Release::Nothing => {}
+                },
                 MouseEventKind::ScrollUp => {
                     app.scroll_up();
                 }
@@ -374,6 +391,7 @@ fn handle_key_press(
     }
 
     match (code, modifiers) {
+        (KeyCode::Esc, _) if app.cancel_drag() => {}
         (KeyCode::Char('q'), _)
         | (KeyCode::Esc, _)
         | (KeyCode::Char('c'), crossterm::event::KeyModifiers::CONTROL) => {

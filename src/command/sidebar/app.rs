@@ -276,6 +276,29 @@ pub struct RowMove {
     pub after: bool,
 }
 
+/// A left press on an agent row, and the drag it may turn into. The shape
+/// (a press that only records, a drag that starts once the pointer leaves the
+/// row, a release that drops) follows herdr's workspace drag
+/// (src/client/shell/mouse.rs, Apache-2.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowDrag {
+    /// Presentation row pressed.
+    pub source_row: usize,
+    /// Whether the pointer has left the pressed row since.
+    pub dragging: bool,
+    /// Where a release would drop it, if anywhere.
+    pub target: Option<RowMove>,
+}
+
+/// What a left release means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    /// Pressed and released on one row: the click focuses that agent.
+    Click(usize),
+    Drop(RowMove),
+    Nothing,
+}
+
 /// The lists a move rewrites. `None` leaves that list as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MovePlan {
@@ -366,6 +389,8 @@ pub struct SidebarApp {
     pub pinning: bool,
     /// Whether `J`/`K`, `=` and a drag reorder rows (`sidebar.reorder`).
     pub reorder: bool,
+    /// The press or drag in progress, if any.
+    pub drag: Option<RowDrag>,
     /// Parsed sidebar templates.
     pub templates: ParsedTemplates,
     /// Most recent template parse failure, shown in the sidebar until fixed.
@@ -452,6 +477,7 @@ impl SidebarApp {
             pinned_pane_ids: std::collections::HashSet::new(),
             pinning: true,
             reorder: true,
+            drag: None,
             templates: ParsedTemplates {
                 compact: parse_line("{primary}").unwrap(),
                 tiles: vec![parse_line("{primary}").unwrap()],
@@ -551,6 +577,7 @@ impl SidebarApp {
             pinned_pane_ids: std::collections::HashSet::new(),
             pinning: config.sidebar.pinning(),
             reorder: config.sidebar.reorder(),
+            drag: None,
             templates,
             template_error,
             agent_icons,
@@ -1350,7 +1377,7 @@ impl SidebarApp {
     }
 
     /// Presentation row under the cursor, if the cursor is over the list.
-    fn hit_test_row(&self, column: u16, row: u16) -> Option<usize> {
+    pub(super) fn hit_test_row(&self, column: u16, row: u16) -> Option<usize> {
         if self.agents.is_empty() {
             return None;
         }
@@ -1652,6 +1679,89 @@ impl SidebarApp {
             plan.order = Some(moved);
         }
         Some(plan)
+    }
+
+    /// The move a drop on `hovered` would make for the row pressed at
+    /// `source_row`. Dragging down drops after the row under the pointer,
+    /// dragging up before it. A header or fold row stands for the edge of the
+    /// section it borders, so dragging up onto the header under the pins drops
+    /// last in the pinned group.
+    pub fn drop_target(&self, source_row: usize, hovered: usize) -> Option<RowMove> {
+        let source = self.agent_of_row(source_row)?;
+        if hovered == source_row {
+            return None;
+        }
+        let down = hovered > source_row;
+        if let Some(anchor) = self.agent_of_row(hovered) {
+            return Some(RowMove {
+                source,
+                anchor,
+                after: down,
+            });
+        }
+        // A header or fold: the nearest agent on the side the pointer came
+        // from ends the section above; failing that, the first one below opens
+        // the section under it.
+        let above = (0..hovered).rev().find_map(|row| self.agent_of_row(row));
+        let below = (hovered + 1..self.rows.len()).find_map(|row| self.agent_of_row(row));
+        let (anchor, after) = match (down, above, below) {
+            (true, _, Some(below)) => (below, false),
+            (false, Some(above), _) => (above, true),
+            (_, Some(above), None) => (above, true),
+            (_, None, Some(below)) => (below, false),
+            (_, None, None) => return None,
+        };
+        (anchor != source).then_some(RowMove {
+            source,
+            anchor,
+            after,
+        })
+    }
+
+    /// A left press on presentation row `row`.
+    pub fn mouse_press(&mut self, row: usize) {
+        self.drag = self.agent_of_row(row).map(|_| RowDrag {
+            source_row: row,
+            dragging: false,
+            target: None,
+        });
+    }
+
+    /// The pointer moved with the left button down, over `row` if over the list.
+    pub fn mouse_drag(&mut self, row: Option<usize>) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let dragging = drag.dragging || row.is_some_and(|row| row != drag.source_row);
+        let target = row.and_then(|row| self.drop_target(drag.source_row, row));
+        self.drag = Some(RowDrag {
+            dragging,
+            target,
+            ..drag
+        });
+    }
+
+    /// The left button came up.
+    pub fn mouse_release(&mut self) -> Release {
+        match self.drag.take() {
+            Some(RowDrag {
+                dragging: false,
+                source_row,
+                ..
+            }) => self
+                .agent_of_row(source_row)
+                .map_or(Release::Nothing, Release::Click),
+            Some(RowDrag {
+                target: Some(target),
+                ..
+            }) => Release::Drop(target),
+            _ => Release::Nothing,
+        }
+    }
+
+    /// Put a dragged row back: Esc during a drag. Returns whether one was held.
+    pub fn cancel_drag(&mut self) -> bool {
+        self.drag.take().is_some()
     }
 
     /// Apply a move to settings.json and have the daemon reorder. The
@@ -2758,6 +2868,93 @@ mod grouping_tests {
             ),
             None
         );
+    }
+
+    /// PINNED: %1 %2 | LIVE: %3 %4. Rows: 0 H, 1 %1, 2 %2, 3 H, 4 %3, 5 %4.
+    fn drag_app() -> SidebarApp {
+        let mut app = app();
+        let agents = keyed(&[
+            ("%1", "api", "s"),
+            ("%2", "api", "s"),
+            ("%3", "api", "s"),
+            ("%4", "api", "s"),
+        ]);
+        app.apply_snapshot(pinned(snapshot(None, agents), &["%1", "%2"]));
+        app
+    }
+
+    fn row_move(source: usize, anchor: usize, after: bool) -> Option<RowMove> {
+        Some(RowMove {
+            source,
+            anchor,
+            after,
+        })
+    }
+
+    #[test]
+    fn a_drop_lands_after_the_row_below_and_before_the_row_above() {
+        let app = drag_app();
+        assert_eq!(app.drop_target(5, 4), row_move(3, 2, false));
+        assert_eq!(app.drop_target(1, 2), row_move(0, 1, true));
+        assert_eq!(app.drop_target(1, 5), row_move(0, 3, true));
+        assert_eq!(app.drop_target(4, 4), None);
+    }
+
+    #[test]
+    fn a_header_stands_for_the_edge_of_its_section() {
+        let app = drag_app();
+        // Up onto LIVE's header: last in PINNED, which pins it (picture A4).
+        assert_eq!(app.drop_target(5, 3), row_move(3, 1, true));
+        // Down onto LIVE's header: first below the pins.
+        assert_eq!(app.drop_target(1, 3), row_move(0, 2, false));
+        // Up onto the top header: first in PINNED.
+        assert_eq!(app.drop_target(4, 0), row_move(2, 0, false));
+    }
+
+    #[test]
+    fn a_press_and_release_on_one_row_is_still_a_click() {
+        let mut app = drag_app();
+        app.mouse_press(4);
+        // Wandering inside the pressed tile is not a drag.
+        app.mouse_drag(Some(4));
+        assert_eq!(app.mouse_release(), Release::Click(2));
+        assert_eq!(app.drag, None);
+    }
+
+    #[test]
+    fn a_release_after_leaving_the_row_drops_where_the_pointer_is() {
+        let mut app = drag_app();
+        app.mouse_press(5);
+        app.mouse_drag(Some(2));
+        app.mouse_drag(Some(4));
+        assert!(app.drag.is_some_and(|drag| drag.dragging));
+        assert_eq!(
+            app.mouse_release(),
+            Release::Drop(RowMove {
+                source: 3,
+                anchor: 2,
+                after: false
+            })
+        );
+        // Back over its own row, or off the list: no drop, and no click either.
+        app.mouse_press(5);
+        app.mouse_drag(Some(4));
+        app.mouse_drag(Some(5));
+        assert_eq!(app.mouse_release(), Release::Nothing);
+        app.mouse_press(5);
+        app.mouse_drag(Some(4));
+        app.mouse_drag(None);
+        assert_eq!(app.mouse_release(), Release::Nothing);
+    }
+
+    #[test]
+    fn escape_puts_a_dragged_row_back() {
+        let mut app = drag_app();
+        app.mouse_press(5);
+        app.mouse_drag(Some(4));
+        assert!(app.cancel_drag());
+        assert_eq!(app.mouse_release(), Release::Nothing);
+        assert!(!app.cancel_drag());
     }
 
     #[test]
